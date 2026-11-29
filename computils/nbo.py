@@ -773,6 +773,27 @@ def GenNboScriptText(archivePath: Path, jobName: str, outputName: str, cpus: int
     lines.append("\nunalias rm 2>/dev/null || true\n")
     lines.append(f"command rm -f {shlex.quote(archivePath.stem + '.nbo')}\n")
     lines.append(f"{exe} {shlex.quote(archivePath.stem)}\n")
+    # Some gennbo wrappers background the compiled binary (&) and exit immediately; wait for same-shell children
+    # and any reparented *gennbo* process carrying this SLURM_JOB_ID before letting the batch job terminate.
+    lines.append(
+        "wait\n"
+        "if [ -n \"${SLURM_JOB_ID:-}\" ] && [ -d /proc ]; then\n"
+        "    sleep 1\n"
+        "    while :; do\n"
+        "        alive=0\n"
+        "        for p in /proc/[0-9]*; do\n"
+        "            pid=\"${p#/proc/}\"\n"
+        "            [ \"$pid\" = \"$$\" ] && continue\n"
+        "            comm=$(cat \"$p/comm\" 2>/dev/null) || continue\n"
+        "            case \"$comm\" in *gennbo*)\n"
+        "                tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qx \"SLURM_JOB_ID=${SLURM_JOB_ID}\" && alive=1 && break ;;\n"
+        "            esac\n"
+        "        done\n"
+        "        [ \"$alive\" -eq 1 ] || break\n"
+        "        sleep 2\n"
+        "    done\n"
+        "fi\n"
+    )
     return "".join(lines)
 
 

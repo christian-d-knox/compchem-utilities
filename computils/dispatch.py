@@ -946,13 +946,31 @@ def _DispatchGoodVibes(intent: GoodVibesIntent) -> None:
                                for name, row in run.rows.items()]})
 
 
+def _GoodVibesCommand() -> list[str] | None:
+    """Resolve `goodvibes` via the active Python environment even over non-interactive SSH without PATH setup."""
+    import importlib.util
+    import shutil
+    pyDir = Path(sys.executable).parent
+    for candidate in (pyDir / "goodvibes", pyDir / "Scripts" / "goodvibes.exe", pyDir / "goodvibes.exe"):
+        if candidate.is_file():
+            return [str(candidate)]
+    if importlib.util.find_spec("goodvibes") is not None:
+        return [sys.executable, "-m", "goodvibes"]
+    found = shutil.which("goodvibes")
+    return [found] if found else None
+
+
 def _RunGoodVibes(arguments: list[str], inputs: list[Path]):
     """goodvibes with these flags on these structures, its output captured (None: it isn't installed, said already)."""
+    cmd = _GoodVibesCommand()
+    if cmd is None:
+        agent.Fail("GoodVibes isn't installed, or isn't on PATH.")
+        return None
     try:
-        return subprocess.run(["goodvibes", *arguments, *(str(path) for path in inputs)], capture_output=True,
+        return subprocess.run([*cmd, *arguments, *(str(path) for path in inputs)], capture_output=True,
                               text=True, encoding="utf-8", errors="replace",
                               env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-    except FileNotFoundError:
+    except OSError:
         agent.Fail("GoodVibes isn't installed, or isn't on PATH.")
         return None
 
