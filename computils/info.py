@@ -92,6 +92,17 @@ def FileFacts(path: Path, full: bool = True) -> dict:
         if problems:
             facts["problems"] = problems
         return facts
+    if path.suffix.lower() == ".nbo":
+        from .nbo import ParseNboSummary
+        summary = ParseNboSummary(path)
+        if summary is None:
+            facts["kind"] = "other"
+            return facts
+        facts.update(kind="nbo", program="GenNBO", status="Normal")
+        facts.update({k: v for k, v in summary.items() if k not in ("npa", "wibergTotals")})
+        if summary.get("npa"):
+            facts["atoms"] = len(summary["npa"])
+        return facts
     with MapFile(path) as data:
         if path.suffix in OutputExtensions() and ExtractProgram(data, path.suffix) == CREST_PROGRAM:
             from .crest import CrestFacts

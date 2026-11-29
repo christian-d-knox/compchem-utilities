@@ -1,4 +1,4 @@
-import functools, os, regex, subprocess, time
+import functools, math, os, regex, subprocess, time
 from dataclasses import dataclass, field
 from pathlib import Path
 from .console  import console
@@ -170,15 +170,24 @@ def _ReleaseFrozen(tokens: list[str]) -> bool:
     return True
 
 def NboReadRoute(route: str) -> str:
-    """A Gaussian route that reads the $NBO keylist written after its input (-nbo): pop=nbo7read, joined to its own pop
-    options (pop=full -> pop=(full,nbo7read)). An NBO option it already has (pop=nbo, pop=nbo6read) is replaced, since
-    -nbo asks for NBO 7 with the keylist."""
+    """A Gaussian route that reads the $NBO keylist written after its input (-nbo): `nbo7read` (or `nboread` when
+    nboVersion=3), merged with any Defaults.nboPopOptions (e.g. savenbos,savenlmos) and existing pop options."""
+    target = "nbo7read" if int(Defaults.nboVersion) >= 7 else "nboread"
+    extraPop = [
+        tok.strip() for tok in (Defaults.nboPopOptions or "").replace(";", ",").split(",")
+        if tok.strip() and tok.strip().lower() not in ("nbo", "nboread", "nbo7", "nbo7read")
+    ]
     tokens = route.split()
     pop = _KeywordAt(tokens, "pop(?:ulation)?")
     if pop is None:
-        return route + " pop=nbo7read"
-    options = [option for option in _KeywordOptions(tokens[pop]) if not option.startswith("nbo")] + ["nbo7read"]
-    tokens[pop] = f"pop={options[0]}" if len(options) == 1 else f"pop=({','.join(options)})"
+        opts = [*extraPop, target]
+        return route + " " + (f"pop={opts[0]}" if len(opts) == 1 else f"pop=({','.join(opts)})")
+    existing = [option for option in _KeywordOptions(tokens[pop]) if not option.startswith("nbo")]
+    merged = list(existing)
+    for tok in [*extraPop, target]:
+        if tok.lower() not in {opt.lower() for opt in merged}:
+            merged.append(tok)
+    tokens[pop] = f"pop={merged[0]}" if len(merged) == 1 else f"pop=({','.join(merged)})"
     return " ".join(tokens)
 
 def ChainStage(route: str, genInCheckpoint: bool, frozenBy: int = 0) -> tuple[str, str, bool, list[str]]:
@@ -359,8 +368,17 @@ def JobInputText(molecule: Molecule, checkpoint: bool = False, nbo7: bool = Fals
                         parts.append(ecpSection)
                 sections.append("\n".join(link0) + "\n" + "\n".join(parts) + "\n")
             text = "--Link1--\n".join(sections)
-            # New NBO7 section (the last stage's, whose route reads it: pop=nbo7read)
-            text += f"{Defaults.nboKeylist} FILE={molecule.baseName} ARCHIVE $END\n\n" if nbo7 else "\n"
+            # New NBO section (the last stage's route reads it via nbo7read / nboread)
+            if nbo7:
+                from .nbo import NormalizeNboKeylist
+                keyline, nboWarnings = NormalizeNboKeylist(
+                    Defaults.nboKeylist, molecule.baseName, includeArchive=True, nboVersion=Defaults.nboVersion,
+                )
+                for msg in nboWarnings:
+                    agent.Warn(msg)
+                text += f"{keyline}\n\n"
+            else:
+                text += "\n"
             return text
 
         case Defaults.orcaExtension:
@@ -397,20 +415,50 @@ _ORCA_GEOMETRY = r"(?im)^[ \t]*\*[ \t]*(xyzfile|xyz)[ \t]+(-?\d+)[ \t]+(\d+)[^\n
 _ORCA_GEOMETRY_END = r"(?m)^[ \t]*\*[ \t]*$"
 _GAUSSIAN_INPUT_ROUTE_RE = regex.compile(GAUSSIAN_INPUT_ROUTE)
 _TITLE_AND_MOLECULE_RE = regex.compile(_TITLE_AND_MOLECULE)
+_ORCA_ROUTE_LINE_RE = regex.compile(r"(?m)^(![ \t]*)(.+)$")
+_ORCA_PAL_RE = regex.compile(r"(?im)%pal\s+nprocs\s+\d+\s+end")
+_ORCA_MAXCORE_RE = regex.compile(r"(?im)%maxcore\s+\d+")
+
 
 def _RenamedCheckpoint(line: str, oldName: str, newName: str) -> str:
     """A %chk/%oldchk line with a checkpoint named after the old job renamed for the new one (8a_2.chk -> 8a_re_2.chk)."""
     return regex.sub(rf"(?i)^(%(?:old)?chk=)(.*?){regex.escape(oldName)}(?=[_.])", rf"\g<1>\g<2>{newName}", line)
 
+
+def _PatchGaussianLink0Resources(link0: list[str], cpus: int | None, memoryRatio: float | None) -> list[str]:
+    if cpus is None and memoryRatio is None:
+        return link0
+    out = list(link0)
+    if cpus is not None:
+        replaced = False
+        for i, line in enumerate(out):
+            if line.lower().startswith(("%nprocshared=", "%nproc=")):
+                out[i] = f"%nprocshared={cpus}"
+                replaced = True
+        if not replaced:
+            out.insert(0, f"%nprocshared={cpus}")
+    if memoryRatio is not None and cpus is not None:
+        memGB = max(1, int(round(cpus * memoryRatio)))
+        replaced = False
+        for i, line in enumerate(out):
+            if line.lower().startswith("%mem="):
+                out[i] = f"%mem={memGB}GB"
+                replaced = True
+        if not replaced:
+            out.insert(0, f"%mem={memGB}GB")
+    return out
+
+
 def RestartInputText(inputPath: Path, program: str, stage: int, molecule: Molecule, oldName: str,
-                     newName: str) -> tuple[str, str]:
+                     newName: str, routeTransform=None, extraOrcaBlock: str = "",
+                     cpus: int | None = None, memoryRatio: float | None = None) -> tuple[str, str]:
     """A job's input restarted at one of its stages (1-based): that stage and every one after it, as written, with the
     molecule's coordinates (the failed job's last geometry) in the restarted stage. (text, '') or ('', why it can't).
     Gaussian: the restarted stage writes its own title, charge line and coordinates (a geom=allcheck/check token goes:
     the checkpoint's geometry is the old job's), keeping guess=read and ChkBasis, which read from %oldchk=<the
     checkpoint that stage was writing> when it isn't the first; checkpoints named after the old job are renamed. ORCA
     (one stage): the '* xyz' rows are replaced. Everything else (Link 0, resources, ModRed lines, basis, blocks, NBO)
-    is kept as written."""
+    is kept as written, with optional `routeTransform`, `extraOrcaBlock`, and updated `cpus`/`memoryRatio`."""
     if not HasContent(inputPath):
         return "", f"its input {inputPath.name} is gone"
     with MapFile(inputPath) as data:
@@ -421,9 +469,23 @@ def RestartInputText(inputPath: Path, program: str, stage: int, molecule: Molecu
 
     if program == Defaults.orcaExtension:
         text = stages[0]
+        if routeTransform is not None:
+            text = _ORCA_ROUTE_LINE_RE.sub(lambda m: f"{m.group(1)}{routeTransform(m.group(2).strip())}", text, count=1)
+        if cpus is not None:
+            text = _ORCA_PAL_RE.sub(f"%pal nprocs {cpus} end", text, count=1)
+        if memoryRatio is not None:
+            maxcore = max(500, int(round(memoryRatio * 1000)))
+            text = _ORCA_MAXCORE_RE.sub(f"%maxcore {maxcore}", text, count=1)
         geometry = regex.search(_ORCA_GEOMETRY, text)
         if geometry is None:
             return "", f"{inputPath.name} has no '* xyz' or '* xyzfile' geometry"
+        if extraOrcaBlock:
+            if "%scf" in extraOrcaBlock.lower():
+                from .recover import InjectOrcaScfMaxIter
+                text = InjectOrcaScfMaxIter(text, 500)
+            else:
+                text = text[:geometry.start()] + extraOrcaBlock.rstrip() + "\n\n" + text[geometry.start():]
+            geometry = regex.search(_ORCA_GEOMETRY, text)
         if geometry.group(1).lower() == "xyzfile":
             return text[:geometry.start()] + f"* xyz {geometry.group(2)} {geometry.group(3)}\n{coordinates}*\n" + \
                    text[geometry.end():], ""
@@ -440,6 +502,7 @@ def RestartInputText(inputPath: Path, program: str, stage: int, molecule: Molecu
             return "", f"stage {number} of {inputPath.name} has no route"
         link0 = [_RenamedCheckpoint(line, oldName, newName) if not (number == stage and line.lower().startswith("%oldchk"))
                  else line for line in section[:routeMatch.start()].splitlines() if line.strip()]
+        link0 = _PatchGaussianLink0Resources(link0, cpus, memoryRatio)
         route, after = routeMatch.group(1), section[routeMatch.end():]
         if number == stage:
             # The checkpoint this stage was writing holds its last orbitals (and a Gen basis): the new one starts there
@@ -455,6 +518,11 @@ def RestartInputText(inputPath: Path, program: str, stage: int, molecule: Molecu
             if reads:
                 tokens.pop(geom)
                 route = " ".join(tokens)
+            if routeTransform is not None:
+                transformed = routeTransform(route)
+                if route.lstrip().startswith("#") and not transformed.lstrip().startswith("#"):
+                    transformed = "# " + transformed.lstrip()
+                route = transformed
             if "allcheck" not in reads:
                 # Its own title and charge line are kept; the coordinates are the last geometry
                 written = _TITLE_AND_MOLECULE_RE.match(after)
@@ -593,6 +661,11 @@ def runJob(molecule: Molecule, intent: JobIntent, trackedJobs: list) -> None:
         inputText = ExtractOrcaInput(data) if molecule.extensionType == Defaults.orcaExtension else ""
         optimizes = any(JobChecks(route, molecule.extensionType, inputText).optimizes
                         for route in InputRoutes(data, molecule.extensionType))
+        hasNboInput = False
+        if molecule.extensionType == Defaults.gaussianExtension:
+            hasNboInput = intent.nbo7 or any("nbo" in r.lower() for r in InputRoutes(data, molecule.extensionType))
+    if molecule.extensionType == Defaults.orcaExtension and intent.memoryRatio is not None and intent.reRuns:
+        jobRam = max(jobRam, math.ceil(1.2 * cpus * intent.memoryRatio) + Defaults.memoryBuffer)
 
     # The Neva-Touch Scheduler's hook: the step this job takes once it ends, with the next job's resources. A batch's
     # next job (thenSteps, e.g. -re --then-sp) is written into each job's own chain file, for a job that optimizes: a
@@ -608,10 +681,23 @@ def runJob(molecule: Molecule, intent: JobIntent, trackedJobs: list) -> None:
             console.print(f"[info]{molecule.baseName} doesn't optimize: the Neva-Touch Scheduler has no next job for "
                           "it.[/info]")
     hookCommand = (HookCommand(nevaTouch, outputPath, intent.nextCpus, intent.nextMemoryRatio, intent.reRuns,
-                               intent.firstStage, intent.wallTime, intent.partition, intent.cluster, chain)
+                               intent.firstStage, intent.wallTime, intent.partition, intent.cluster, chain,
+                               noGates=intent.noGates, rerunCounts=intent.rerunCounts)
                    if nevaTouch else [])
     hook = (HookLines(hookCommand, outputPath.parent, outputPath.parent / fileCreation(molecule.baseName, NTS_LOG))
             if hookCommand else "")
+    nboExtract = ""
+    if molecule.extensionType == Defaults.gaussianExtension and hasNboInput and Defaults.autoExtractNbo:
+        import shlex
+        from .environment import StablePython
+        ntsLogPath = outputPath.parent / fileCreation(molecule.baseName, NTS_LOG)
+        extractCmd = " ".join(shlex.quote(w) for w in (StablePython(), "-m", "computils", "-gennbo", "--extract", str(outputPath)))
+        nboExtract = (
+            "g16_status=$?\n"
+            f"# Auto-extract standalone <name>.nbo and patch <name>.47 line 2 (stripping ARCHIVE)\n"
+            f"( cd {shlex.quote(str(outputPath.parent))} && {extractCmd} ) >> {shlex.quote(str(ntsLogPath))} 2>&1 || true\n"
+            "(exit $g16_status)\n"
+        )
 
     slurmHandler(molecule, queueName, outputName, cpus, jobRam, intent.wallTime, intent.partition, intent.cluster)
 
@@ -621,6 +707,8 @@ def runJob(molecule: Molecule, intent: JobIntent, trackedJobs: list) -> None:
             with open(queueName, 'a') as outputFile:
                 outputFile.writelines(Defaults.gaussianNonVariant)
                 outputFile.write(f"\ng16 < {molecule.fullPath}\n\n")
+                if nboExtract:
+                    outputFile.write(nboExtract)
                 outputFile.write(hook)
 
         case Defaults.orcaExtension:

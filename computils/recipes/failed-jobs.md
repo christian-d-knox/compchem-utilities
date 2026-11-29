@@ -5,13 +5,19 @@
        {cu} -st --json
 
 2. What an output says, in a few hundred tokens instead of a 100 MB file (`status`, `termination`, `convergence`,
-   `outOfSteps`, `imaginaryFrequencies`, `stability`, `s2`):
+   `outOfSteps`, `imaginaryFrequencies`, `stability`, `s2`, plus `diagnosis` and `warnings` for SCF/internal-coord/OOM/T1/OSS
+   collapse/NBO3 metal artifacts):
 
        {cu} -info 8a.out --json
 
 3. `next` suggests `-re` for an error termination or an optimization out of steps: a re-run from the last geometry
-   with the same route (8a_re). Preview it, and ask the human first unless the cause is clearly mechanical (out of
-   steps, out of time); a wrong charge, multiplicity or method is theirs to fix.
+   with the same route (8a_re). On Neva-Touch Scheduler chains (`--then-sp`), bounded autonomous recovery escalates
+   mechanical failures (`outOfSteps`, SLURM `TIMEOUT` walltime step-up, `OOM`/`MemPerIJPair` resource resizing, Gaussian
+   `L103` `cartesian`/`gic`, and `L502` SCF `NoVarAcc -> NoIncFock -> XQC` / ORCA `SlowConv`) up to `ntsReRunLimit`
+   per category (`ntsMaxTotalReRuns` globally), and gates single points on `n_imag`, unintended `! Frozen` coordinates,
+   and TS eigenvector overlap (`--no-gates` bypasses pre-SP gates when intended); unrecoverable or exhausted chains
+   report `Halted` with no SP submitted. For manual fixes, preview `-re` and ask the human first unless purely
+   mechanical; a wrong charge, multiplicity or method is theirs to fix.
 
        {cu} -re 8a.out --dry-run --json
 

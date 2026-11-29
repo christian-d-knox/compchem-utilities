@@ -418,6 +418,9 @@ class CrestJob:
     partition:       str | None   = None
     cluster:         str | None   = None
     constraintsText: str          = ""
+    nevaTouch:       str          = ""
+    chainFile:       str          = ""
+    hookCommand:     list[str]    = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # The species' search, however its name was typed (8a -> 8a_CREST; JobName)
@@ -542,8 +545,14 @@ class CrestJob:
 
     def ScriptText(self) -> str:
         from .jobs import SlurmHeaderText
-        return (SlurmHeaderText(self.name, self.output, self.cpus, self.jobRam, self.wallTime, self.partition,
+        text = (SlurmHeaderText(self.name, self.output, self.cpus, self.jobRam, self.wallTime, self.partition,
                                 self.cluster) + self.RunText())
+        if self.hookCommand:
+            from .nevatouch import HookLines
+            from .stalk import NTS_LOG
+            # Flush crest_conformers.xyz back to $SLURM_SUBMIT_DIR BEFORE NTS Fanout runs, preserving crest's $?
+            text += HookLines(self.hookCommand, Path("$SLURM_SUBMIT_DIR"), self.File(NTS_LOG), beforeHook="CopyBack\n")
+        return text
 
     def Write(self, folder: Path | None = None) -> list[Path]:
         """Writes the starting geometry, the constraints file (a stale one of this name is removed) and the script into
@@ -611,6 +620,7 @@ def Submit(job: CrestJob, trackedJobs: list, folder: Path | None = None) -> bool
     agent.Submitted(job.name, jobID, cluster, str(outputPath), "")
     tracked = TrackedJob(jobID, cluster, job.name, str(outputPath), jobLocation(job.partition, job.cluster),
                          CREST_PROGRAM, time.time(), [Stage(planned=CONFORMER_SEARCH)],
+                         nevaTouch=job.nevaTouch, hookCommand=list(job.hookCommand),
                          runsFrom=str(Path(sys.prefix)) if usesEnvironment else "")
     TrackJobs([tracked])
     trackedJobs.append(tracked)

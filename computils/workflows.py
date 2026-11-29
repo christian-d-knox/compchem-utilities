@@ -30,12 +30,17 @@ def ReRunName(molecule: Molecule) -> str:
 
 # Also runs the first job of a benchmark, which passes its BenchmarkIntent (same fields)
 def genSinglePoint(molecule: Molecule, intent: JobIntent, trackedJobs: list) -> None:
+    import copy
     startTime = time.monotonic()
 
     # The job's name, route template and program: a route given (--route, a Neva-Touch Scheduler chain step's), else
     # Single Point Methods' entry chosen by -ovr
     template = (ParseRouteTemplate(intent.route) if getattr(intent, "route", None)
                 else Catalog.templates[intent.indexOverride])
+    blocks = getattr(intent, "blocks", None)
+    if blocks:
+        template = copy.copy(template)
+        template.blocks = list(template.blocks) + [b for b in blocks if b not in template.blocks]
     Retarget(molecule, SinglePointName(molecule), template)
 
     # Calls the separate file generation method, feeds directly into runJob. Skip this job if generation failed

@@ -18,7 +18,8 @@ ACTION_FLAGS = {
     "profile": Action.PROFILE, "refresh": Action.REFRESH, "attributions": Action.ATTRIBUTIONS,
     "neva_touch": Action.NEVA_TOUCH, "info": Action.INFO, "methods": Action.METHODS, "optimize": Action.OPTIMIZE,
     "si": Action.SI_SCRAPER, "agent": Action.AGENT, "xyz": Action.XYZ, "crest": Action.CREST,
-    "cancel": Action.CANCEL, "scrape": Action.SCRAPE, "config": Action.CONFIG,
+    "cancel": Action.CANCEL, "scrape": Action.SCRAPE, "config": Action.CONFIG, "gennbo": Action.GENNBO,
+    "curse": Action.CURSE,
 }
 
 
@@ -94,6 +95,12 @@ def BuildParser() -> argparse.ArgumentParser:
     actionGroup.add_argument('-config', '--config', action='store_true',
                              help="Inspect or edit ONLY the nearest project's .computils/ config (project.toml, "
                                   "keylists.cusf, spinstates.txt), never global config.")
+    actionGroup.add_argument('-gennbo', '--gennbo', nargs='+', metavar="FILE",
+                             help="Run standalone GenNBO on .47 archives via SLURM, or --extract .nbo and patch .47 "
+                                  "from Gaussian -nbo outputs.")
+    actionGroup.add_argument('-curse', '--curse', nargs='*', metavar="FILE",
+                             help="Run CompUtils Reaction Sequence Engine (CURSE): SMILES/.xyz/.cueif/CREST.out "
+                                  "through CREST -> Opt/ModRed/Stab/OptTS -> Dedupe -> Gaussian/ORCA SP.")
     # Handled in Main() before parsing; listed here for --help and so argparse rejects it alongside another action
     actionGroup.add_argument('-tui', '--tui', action='store_true', help="Open the TUI. Cannot be combined with any other flag.")
     # The Neva-Touch Scheduler's hook (nevatouch.HookCommand writes it into job scripts): never typed, so not listed
@@ -165,6 +172,8 @@ def BuildParser() -> argparse.ArgumentParser:
                           help="The single point's cluster, SLURM's -M (default: the optimization's).")
     optGroup.add_argument('--sp-nbo', action='store_true', help="The single point writes the NBO keylist (Gaussian).")
     optGroup.add_argument('--sp-checkpoint', action='store_true', help="The single point writes a checkpoint (Gaussian).")
+    optGroup.add_argument('--no-gates', action='store_true',
+                          help="Bypass Neva-Touch pre-SP quality gates (n_imag, inherited frozen coords, TS eigenvector).")
     # -crest's own settings (the Conformer Search builder's rows); --method/--route/--charge/--mult/--name/--cpus/--memory
     # are -opt's flags, read the same way
     crestGroup = parser.add_argument_group(
@@ -198,8 +207,20 @@ def BuildParser() -> argparse.ArgumentParser:
                           help="With -opt on a .cueif batch: Optimization Method for Intermediate entries (overridden "
                                "by an entry's own Method).")
     eifGroup.add_argument('--ts-method', default=None, metavar="NAME",
-                          help="With -opt on a .cueif batch: Optimization Method for TS entries (overridden by an "
-                               "entry's own Method).")
+                          help="With -opt/-curse on a .cueif batch: Optimization Method for TS entries (overridden "
+                               "by an entry's own Method).")
+    curseGroup = parser.add_argument_group("reaction sequence engine (-curse)")
+    curseGroup.add_argument('--skip-crest', action='store_true',
+                            help="With -curse: skip CREST and submit RDKit/XYZ geometry directly to DFT.")
+    curseGroup.add_argument('--dedupe', action=argparse.BooleanOptionalAction, default=None,
+                            help="With -curse: toggle N-to-M conformer deduplication barrier (default: on).")
+    curseGroup.add_argument('--crest-method', default=None, metavar="NAME",
+                            help="With -curse: Conformer Search Method name (cu -methods; default: first).")
+    curseGroup.add_argument('--ts-hessian', type=str.lower, choices=("readfc", "calcfc"), default=None,
+                            help="With -curse: OptTS Hessian after ModRed+Freq for closed-shell TSs (open-shell TSs "
+                                 "always enforce calcfc after Stab).")
+    curseGroup.add_argument('--structure-type', type=str.lower, choices=("intermediate", "ts"), default=None,
+                            help="With -curse on single files/--smiles: Intermediate or TS (default: Intermediate).")
     # -gv's settings (the GoodVibes Builder's rows): any of them, or a run nobody can answer, skips the wizard
     gvGroup = parser.add_argument_group("goodvibes (-gv; without these the wizard asks, unless nobody can answer)")
     gvGroup.add_argument('--qh', action=argparse.BooleanOptionalAction, default=None,
@@ -246,6 +267,29 @@ def BuildParser() -> argparse.ArgumentParser:
                              help=f"Each match's block: through the first later line matching REGEX (a table; at most "
                                   f"{SCRAPE_MAX_LINES} lines).")
     scrapeGroup.add_argument('--case', action='store_true', help="Match case exactly.")
+    scrapeGroup.add_argument('--nbo', type=str.lower, default=None,
+                             choices=("npa", "e2", "steric", "wiberg", "nlmo", "summary"),
+                             help="Structured NBO property query on Gaussian -nbo outputs or standalone .nbo files "
+                                  "(instead of --find/--until).")
+    scrapeGroup.add_argument('--atoms', default=None, metavar="SPEC",
+                             help="With -scrape --nbo: filter by 1-based atom index list/ranges (e.g. '1,47-50').")
+    scrapeGroup.add_argument('--donor', default=None, metavar="SPEC",
+                             help="With -scrape --nbo e2: filter by donor atom index list/ranges.")
+    scrapeGroup.add_argument('--acceptor', default=None, metavar="SPEC",
+                             help="With -scrape --nbo e2: filter by acceptor atom index list/ranges.")
+    scrapeGroup.add_argument('--pair', default=None, metavar="A-B",
+                             help="With -scrape --nbo steric|wiberg: filter interactions between atoms A and B.")
+    scrapeGroup.add_argument('--min', type=float, default=None, dest="nbo_min", metavar="VALUE",
+                             help="With -scrape --nbo: minimum E(2), |dE(i,j)| (kcal/mol), or Wiberg bond index.")
+    scrapeGroup.add_argument('--nbo-spin', type=str.lower, default="all",
+                             choices=("closed", "alpha", "beta", "all"),
+                             help="With -scrape --nbo: spin block selector (default: all).")
+
+    gennboGroup = parser.add_argument_group("standalone GenNBO & .nbo extraction (-gennbo)")
+    gennboGroup.add_argument('--keywords', default=None, metavar="TEXT",
+                             help="With -gennbo on .47 archives: $NBO keyword string (default: nboKeylist, ARCHIVE stripped).")
+    gennboGroup.add_argument('--extract', action='store_true',
+                             help="With -gennbo on Gaussian .out files: slice <name>.nbo and patch <name>.47 keywords.")
 
     # -config: project-level overrides in .computils/ only (never global)
     configGroup = parser.add_argument_group(
@@ -270,6 +314,7 @@ def BuildParser() -> argparse.ArgumentParser:
 
     # A Neva-Touch Scheduler re-run's count and the original stage it starts at (written into its hook; not listed)
     parser.add_argument('--reruns', type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument('--rerun-counts', default="", help=argparse.SUPPRESS)
     parser.add_argument('--first-stage', type=int, default=1, help=argparse.SUPPRESS)
     # A Neva-Touch Scheduler hook's chain file (nevatouch.ChainPath; written into the hook, not listed)
     parser.add_argument('--chain', default=None, help=argparse.SUPPRESS)
@@ -438,13 +483,13 @@ def ParseCLI(argv: list[str]) -> Intent:
     thenFlags = any(value is not None for value in (args.then_sp, args.sp_cpus, args.sp_memory, args.sp_method,
                                                     args.sp_route, args.sp_wall_time, args.sp_partition,
                                                     args.sp_cluster)) or args.sp_nbo or args.sp_checkpoint
-    if args.optimize is not None or args.rerun is not None:
+    if args.optimize is not None or args.rerun is not None or args.curse is not None:
         draft.optThenSP, draft.optSpCpus, draft.optSpMemory = args.then_sp, args.sp_cpus, args.sp_memory
         draft.optSpMethod, draft.optSpRoute, draft.optSpWallTime = args.sp_method, args.sp_route, args.sp_wall_time
         draft.optSpPartition, draft.optSpCluster = args.sp_partition, args.sp_cluster
         draft.optSpNbo, draft.optSpCheckpoint = args.sp_nbo, args.sp_checkpoint
     elif thenFlags and not args.neva_touch:
-        raise agent.UsageError("--then-sp and --sp-* go with -opt or -re.")
+        raise agent.UsageError("--then-sp and --sp-* go with -opt, -re or -curse.")
     if args.optimize is not None:
         draft.optMethod, draft.optRoute, draft.optName = args.method, args.route, args.name
         draft.optCharge, draft.optMultiplicity, draft.optSpin = args.charge, args.mult, args.spin
@@ -455,24 +500,37 @@ def ParseCLI(argv: list[str]) -> Intent:
             path = Path(lines.strip()).expanduser()
             draft.optModRed[int(stage)] = (path.read_text() if path.is_file()
                                            else "\n".join(line.strip() for line in lines.split(";") if line.strip()))
+    elif args.curse is not None:
+        draft.optMethod, draft.optRoute, draft.optName = args.method, args.route, args.name
+        draft.optCharge, draft.optMultiplicity, draft.optSpin = args.charge, args.mult, args.spin
+        draft.curseSkipCrest = True if args.skip_crest else None
+        draft.curseDedupe = args.dedupe
+        draft.curseCrestMethod = args.crest_method
+        draft.curseTsHessian = args.ts_hessian
+        draft.curseStructureType = args.structure_type
     elif args.rerun is not None and args.method is not None:
         # -re's corrected route, by Optimization Method
         draft.reRunMethod = args.method
+    curseOnlyFlags = (args.skip_crest or None, args.dedupe, args.crest_method, args.ts_hessian, args.structure_type)
+    if any(value is not None for value in curseOnlyFlags) and draft.action != Action.CURSE:
+        raise agent.UsageError("--skip-crest, --dedupe/--no-dedupe, --crest-method, --ts-hessian and "
+                               "--structure-type go with -curse.")
     allowCharge = args.xyz is not None and args.write_eif is not None
-    if args.optimize is None and args.crest is None and (any(value is not None for value in (
+    if args.optimize is None and args.crest is None and args.curse is None and (any(value is not None for value in (
             args.method if args.rerun is None else None,
             args.charge if not allowCharge else None,
             args.mult if not allowCharge else None,
             args.spin,
             args.name if args.xyz is None else None)) or args.modred):
         if not args.neva_touch:
-            raise agent.UsageError("--charge, --mult, --name go with -opt or -crest; --spin and --modred with -opt; "
-                                   "--method with -opt, -crest or -re.")
+            raise agent.UsageError("--charge, --mult, --name go with -opt, -crest or -curse; --spin and --modred with "
+                                   "-opt/-curse; --method with -opt, -crest, -curse or -re.")
     if any(value is not None for value in (args.top, args.ewin, args.write_eif)) and draft.action not in (
-            Action.OPTIMIZE, Action.XYZ):
-        raise agent.UsageError("--top, --ewin and --write-eif go with -opt or -xyz.")
-    if (args.int_method is not None or args.ts_method is not None) and draft.action != Action.OPTIMIZE:
-        raise agent.UsageError("--int-method and --ts-method go with -opt.")
+            Action.OPTIMIZE, Action.XYZ, Action.SCRAPE, Action.CURSE):
+        raise agent.UsageError("--top, --ewin and --write-eif go with -opt, -xyz or -curse (--top also works with -scrape --nbo).")
+    if (args.int_method is not None or args.ts_method is not None) and draft.action not in (
+            Action.OPTIMIZE, Action.CURSE):
+        raise agent.UsageError("--int-method and --ts-method go with -opt or -curse.")
     draft.eifTop = args.top
     draft.eifEwin = args.ewin
     draft.eifWrite = args.write_eif.strip() if args.write_eif is not None else None
@@ -485,22 +543,39 @@ def ParseCLI(argv: list[str]) -> Intent:
         if unknown:
             raise agent.UsageError(f"--route: unknown selector {', '.join(unknown)}.")
         draft.route = args.route
+    if args.no_gates and args.optimize is None and args.rerun is None and args.curse is None and not args.neva_touch:
+        raise agent.UsageError("--no-gates goes with -opt, -re or -curse.")
+    draft.noGates = bool(args.no_gates)
     if args.neva_touch:
         draft.nevaTouchStep, output, draft.nevaTouchJob = args.neva_touch
         draft.files = [Path(output)]
         draft.cpus, draft.memoryRatio = args.cpus, args.memory
         draft.reRuns, draft.firstStage = args.reruns, args.first_stage
+        draft.rerunCounts = args.rerun_counts or ""
         draft.chain = args.chain
 
     scrapeFlags = (args.find, args.latest, args.earliest, args.all or None, args.after or None, args.before or None,
-                   args.until, args.case or None)
+                   args.until, args.case or None, args.nbo, args.atoms, args.donor, args.acceptor, args.pair,
+                   args.nbo_min, None if args.nbo_spin == "all" else args.nbo_spin)
     if any(value is not None for value in scrapeFlags) and draft.action != Action.SCRAPE:
-        raise agent.UsageError("--find, --latest, --earliest, --all, --after, --before, --until and --case go with "
-                               "-scrape.")
+        raise agent.UsageError("--find, --latest, --earliest, --all, --after, --before, --until, --case and "
+                               "--nbo options go with -scrape.")
     if draft.action == Action.SCRAPE:
         draft.scrapeFind, draft.scrapeUntil, draft.scrapeCase = args.find, args.until, args.case
         draft.scrapeFirst, draft.scrapeAfter, draft.scrapeBefore = args.earliest, args.after, args.before
         draft.scrapeLast = None if args.all or args.earliest is not None else (1 if args.latest is None else args.latest)
+        draft.scrapeNboProp = args.nbo
+        draft.scrapeNboAtoms = args.atoms
+        draft.scrapeNboDonor = args.donor
+        draft.scrapeNboAcceptor = args.acceptor
+        draft.scrapeNboPair = args.pair
+        draft.scrapeNboMin = args.nbo_min
+        draft.scrapeNboSpin = args.nbo_spin
+    if (args.keywords is not None or args.extract) and draft.action != Action.GENNBO:
+        raise agent.UsageError("--keywords and --extract go with -gennbo.")
+    if draft.action == Action.GENNBO:
+        draft.gennboKeywords = args.keywords
+        draft.gennboExtract = bool(args.extract)
     if args.cancel:
         draft.cancelJobs = list(args.cancel)
 

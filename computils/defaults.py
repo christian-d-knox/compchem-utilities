@@ -123,8 +123,12 @@ class Defaults:
     # Open-shell handling
     openShellReference = "U"
     ossSpinThreshold = 0.1
-    # Optional job keylist data
+    # Optional job keylist data & standalone GenNBO settings
+    nboVersion = 7
+    nboPopOptions = ""
     nboKeylist = "$NBO STERIC PLOT"
+    gennboExecutable = "gennbo"
+    gennboNonVariant = ""
     # The project's solvent ({smd} in routes, {alpb} in CREST options; solvent.py): '' for the gas phase
     solvent = ""
     mixedBasisVariants = ["Gen", "GenECP", "gen", "genecp"]
@@ -172,8 +176,23 @@ class Defaults:
     routeUnderEachMethod = True
     # The Optimization builder's Neva-Touch Scheduler row starts on (its SP is submitted when the opt ends normally)
     autoNTS = False
-    # How many times the Neva-Touch Scheduler re-runs any one stage of an opt that ran out of optimizer steps
+    # How many times the Neva-Touch Scheduler re-runs any one failure category, and hard global ceiling across all categories
     ntsReRunLimit = 5
+    ntsMaxTotalReRuns = 5
+    # Global pre-SP quality gates on Opt -> SP chains, imaginary cutoff (cm^-1), and automatic OOM/walltime escalation
+    ntsPreSpGates = True
+    ntsImagCutoff = 100.0
+    ntsAutoEscalateOom = True
+    autoExtractNbo = True
+    curseDedupe = True
+    curseDedupeEnergy = 0.05
+    curseDedupeRmsd = 0.15
+    curseTsHessian = "readfc"
+    ntsWallTimeSteps = ["24", "72", "144"]
+    ntsMaxWallTime = "144"
+    ntsMaxMemoryRatio = 12.0
+    ntsMaxNodeMemoryGB = 1400
+    ntsMinCpus = 4
     # How many RDKit conformers a SMILES is built as (smiles.py): the lowest-energy one is used unless another is picked
     rdkitConformers = 10
     # An agent plugin a lab gives its agents (plugin.py): set only by a lab profile, empty for none
@@ -192,15 +211,17 @@ class Defaults:
             "CPU", "memoryRatio", "highMemoryRatio", "memoryBuffer",
             "wallTime", "cluster", "partition", "hpcType",
             "stalkDuration", "stalkFrequency", "submissionList",
+            "ntsWallTimeSteps", "ntsMaxWallTime", "ntsMaxMemoryRatio", "ntsMaxNodeMemoryGB", "ntsMinCpus",
         ],
         "programs.toml": [
             "methodNames", "targetProgram",
             "openShellReference", "ossSpinThreshold",
-            "nboKeylist", "mixedBasisVariants", "solvent",
+            "nboVersion", "nboPopOptions", "nboKeylist", "mixedBasisVariants", "solvent",
             "potCube", "denCube", "valenceCube", "spinCube",
             "coreLineVariants", "ramLineVariants", "terminationVariants",
             "gaussianNonVariant", "orcaNonVariant", "orcaResultSuffixes",
             "crestNonVariant", "crestExecutable", "crestResultFiles",
+            "gennboNonVariant", "gennboExecutable",
         ],
         "extensions.toml": [
             "singlePointExtra", "reRunExtra", "scratchFolderExtra", "crestExtra",
@@ -217,7 +238,9 @@ class Defaults:
         ],
         "qol.toml": [
             "colorMode", "bareCommandOpensTUI", "trackedJobHours", "routeUnderEachMethod", "autoNTS",
-            "ntsReRunLimit", "rdkitConformers",
+            "ntsReRunLimit", "ntsMaxTotalReRuns", "ntsPreSpGates", "ntsImagCutoff", "ntsAutoEscalateOom",
+            "autoExtractNbo", "curseDedupe", "curseDedupeEnergy", "curseDedupeRmsd", "curseTsHessian",
+            "rdkitConformers",
             "agentPluginFolder", "agentPluginUpdater", "agentPluginRepo", "agentPluginBranch",
             "agentPluginProfile",
         ]
@@ -264,7 +287,12 @@ class Defaults:
         "targetProgram": "Program that runs methodNames[i]. Must be the same length as methodNames.",
         "openShellReference": "Reference for open-shell species: \"U\" (default) or \"RO\". OSS (broken-symmetry singlets) always use U.",
         "ossSpinThreshold": "<S**2> above which a multiplicity-1 output is classified as an open-shell singlet (OSS).",
+        "nboVersion": "NBO version used by Gaussian jobs when -nbo is enabled (7 writes pop=nbo7read; 3 uses Gaussian's built-in NBO 3.1 pop=nboread).",
+        "nboPopOptions": "Optional extra comma-separated Gaussian pop=() tokens (e.g. 'savenbos,savenlmos') merged when -nbo is enabled.",
         "nboKeylist": "NBO keylist string appended to relevant Gaussian16 jobs.",
+        "gennboExecutable": "Standalone GenNBO executable name or path for `cu -gennbo` jobs on .47 archives.",
+        "gennboNonVariant": "Standalone GenNBO SLURM script environment (PATH/modules) run before gennbo in `cu -gennbo` jobs.",
+        "autoExtractNbo": "Automatically extract standalone <name>.nbo from Gaussian -nbo outputs and patch <name>.47 keywords (stripping ARCHIVE) on the compute node.",
         "solvent": "The solvent written where a method asks for it ({smd} in a Gaussian or ORCA route, {alpb} in"
             " CREST's options), in each program's own form, e.g. THF. Usually a project's (project.toml); empty for"
             " the gas phase.",
@@ -310,8 +338,25 @@ class Defaults:
             " only the chosen method's route, in its Route row.",
         "autoNTS": "Set to true to start the Optimization builder with the Neva-Touch Scheduler on: when the optimization"
             " ends normally, its single point (Single Point Methods entry 0) is submitted automatically.",
-        "ntsReRunLimit": "How many times the Neva-Touch Scheduler re-runs any one stage of an optimization that ran out of"
-            " optimizer steps (from its last geometry) before it stops the chain.",
+        "ntsReRunLimit": "How many times the Neva-Touch Scheduler re-runs any one failure category (out-of-steps, SCF, "
+            "walltime, OOM, internal coordinates, imaginary mode) before stopping the chain.",
+        "ntsMaxTotalReRuns": "Hard global ceiling on total Neva-Touch Scheduler re-runs across all categories in one "
+            "job chain (prevents oscillating retries from looping indefinitely).",
+        "ntsPreSpGates": "Run pre-SP quality gates (imaginary frequencies, unintended frozen coordinates, TS "
+            "eigenvector overlap) before submitting a single point from an optimization.",
+        "ntsImagCutoff": "Imaginary frequency threshold (cm^-1) below which an intermediate with spurious imaginary "
+            "modes can be nudged via cclib normal-mode displacement and re-run.",
+        "ntsAutoEscalateOom": "Automatically re-size memory/CPUs within node ceilings when a job fails with OOM or "
+            "ORCA MemPerIJPair.",
+        "curseDedupe": "Deduplicate converged conformers before launching Single Points in `cu -curse` (energy + heavy-atom RMSD barrier).",
+        "curseDedupeEnergy": "Maximum |delta E_SCF| (kcal/mol) for two conformers in `cu -curse` to be tested for geometric duplication.",
+        "curseDedupeRmsd": "Maximum symmetry-aware heavy-atom RMSD (Angstrom, proper rotations only) below which conformers are deduplicated.",
+        "curseTsHessian": "Hessian source used for the OptTS stage after ModRed+Freq in `cu -curse`: \"readfc\" (default) or \"calcfc\".",
+        "ntsWallTimeSteps": "Ordered SLURM walltime ladder (hours) stepped up automatically after a walltime timeout.",
+        "ntsMaxWallTime": "Maximum walltime (hours) the Neva-Touch Scheduler will escalate a timed-out job to.",
+        "ntsMaxMemoryRatio": "Maximum memory per core (GB/core) for automatic Gaussian OOM escalation.",
+        "ntsMaxNodeMemoryGB": "Total node memory ceiling (GB) enforced during automatic OOM core/memory re-sizing.",
+        "ntsMinCpus": "Minimum power-of-2 CPU count during automatic ORCA MemPerIJPair core step-down.",
         "rdkitConformers": "How many RDKit conformers a SMILES is built as (ETKDG, then MMFF94): the lowest-energy one is"
             " used unless another is picked.",
         "agentPluginFolder": "An agent plugin's folder on the human's own computer (a git clone; ~ allowed), which the"
@@ -334,6 +379,7 @@ class Defaults:
         "gaussianNonVariant": _warningBox,
         "orcaNonVariant": _warningBox,
         "crestNonVariant": _warningBox,
+        "gennboNonVariant": _warningBox,
     }
 
     # Keys whose list values should always render as multiline arrays for readability.
@@ -343,6 +389,7 @@ class Defaults:
     _PROJECT_KEYS: list[str] = [
         "CPU", "memoryRatio", "highMemoryRatio", "memoryBuffer", "wallTime", "cluster", "partition",
         "openShellReference", "ossSpinThreshold", "nboKeylist", "solvent",
+        "curseDedupe", "curseDedupeEnergy", "curseDedupeRmsd", "curseTsHessian",
     ]
     # Global values displaced by project overrides, and the project values that replaced them. Used so project values
     # never leak into the global TOML files when a wizard re-saves a section
@@ -634,6 +681,11 @@ class Defaults:
                           "Falling back to \"U\".[/warning]")
             cls.openShellReference = "U"
         cls.openShellReference = cls.openShellReference.upper()
+        if str(cls.curseTsHessian).lower() not in ("readfc", "calcfc"):
+            console.print(f"[warning]\\[config] curseTsHessian must be \"readfc\" or \"calcfc\", got "
+                          f"{cls.curseTsHessian!r}. Falling back to \"readfc\".[/warning]")
+            cls.curseTsHessian = "readfc"
+        cls.curseTsHessian = str(cls.curseTsHessian).lower()
 
 
     @classmethod

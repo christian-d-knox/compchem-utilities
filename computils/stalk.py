@@ -9,7 +9,7 @@ import copy, json, os, subprocess, sys, time
 from dataclasses import dataclass, field, asdict, fields
 from pathlib import Path
 
-from .actions  import NTS_SP, NTS_DONE, WAIT_ANY, WAIT_CHAIN, WAIT_ALL
+from .actions  import NTS_SP, NTS_DONE, NTS_FANOUT, NTS_BARRIER, WAIT_ANY, WAIT_CHAIN, WAIT_ALL
 from .console  import console
 from .datafile import RecordEndings
 from .defaults import Defaults, BackUpFile
@@ -32,7 +32,9 @@ AWAITING, IN_PROGRESS, COMPLETE, ERROR, STOPPED, NOT_REACHED = (
 # A job's state before its first ping, and once it has ended (otherwise squeue's: PENDING, RUNNING, ...)
 AWAITING_PING, ENDED = "AWAITING PING", "ENDED"
 # What a job's Neva-Touch Scheduler step did (nevatouch.RunStep), and who took it
-SUBMITTED, FAILED, STOPPED, CHAIN_COMPLETE = "Submitted", "Couldn't Submit", "Stopped", "Chain Complete"
+SUBMITTED, FAILED, STOPPED, CHAIN_COMPLETE, HALTED, DEDUPED, AWAITING_BARRIER = (
+    "Submitted", "Couldn't Submit", "Stopped", "Chain Complete", "Halted", "Duplicate (No SP)", "Awaiting Barrier"
+)
 # ...and for an opt that ran out of optimizer steps: re-run from its last geometry, or stopped after ntsReRunLimit
 RERUN, GAVE_UP = "Re-ran", "Out of Re-runs"
 BY_HOOK, BY_STALKER = "hook", "stalker"
@@ -90,9 +92,11 @@ class TrackedJob:
     reRuns:        int       = 0       # a re-run's: re-runs so far of the stage it starts at
     firstStage:    int       = 1       # the original job's number for its first stage (stages are numbered from it)
     nextJob:       str       = ""      # the job the step submitted: '8a_SP (ID 123456)'
+    nextJobs:      list[str] = field(default_factory=list)  # DAG fan-out children: ['8a_conf1 (ID 123)', ...]
     stepBy:        str       = ""      # BY_HOOK or BY_STALKER
     stepOutcome:   str       = ""      # SUBMITTED, FAILED, STOPPED or CHAIN_COMPLETE
-    stepNote:      str       = ""      # why it couldn't submit
+    stepNote:      str       = ""      # why it couldn't submit, or recovery / halt details
+    stepKind:      str       = ""      # failure category that triggered RERUN/GAVE_UP/HALTED
     stepStage:     int       = 0       # a stage that ran out of steps: the one re-run (or given up on)
     stepCount:     int       = 0       # ...and which re-run of that stage this was (over ntsReRunLimit: given up)
     fallbackTried: bool      = False   # a stalker has taken the step (once only)
@@ -187,7 +191,8 @@ def _WriteStore(stored: dict[str, TrackedJob]) -> None:
 def _Progress(job: TrackedJob) -> tuple:
     return job.ended, job.stage, job.bookmark, job.stepRead
 
-STEP_FIELDS = ("nextJob", "stepBy", "stepOutcome", "stepNote", "stepStage", "stepCount", "fallbackTried")
+STEP_FIELDS = ("nextJob", "nextJobs", "stepBy", "stepOutcome", "stepNote", "stepKind", "stepStage", "stepCount",
+               "fallbackTried")
 
 def _Sync(job: TrackedJob, stored: TrackedJob) -> None:
     """Brings a held copy's shared fields up to the stored record's."""
@@ -495,15 +500,33 @@ def NevaTouchNote(job: TrackedJob, termination: str | None = None) -> str:
     outcome = job.stepOutcome or ((CHAIN_COMPLETE if normal else STOPPED) if job.nevaTouch == NTS_DONE
                                   else "" if normal else STOPPED)
     if outcome == SUBMITTED:
+        if len(job.nextJobs) > 1:
+            return f"Neva-Touch Scheduler submitted {len(job.nextJobs)} jobs ({', '.join(job.nextJobs)})."
         return f"Neva-Touch Scheduler submitted {job.nextJob}."
+    if outcome == DEDUPED:
+        detail = f" ({job.stepNote})" if job.stepNote else ""
+        return f"Neva-Touch Scheduler skipped SP{detail}: duplicate conformer."
+    if outcome == AWAITING_BARRIER:
+        detail = f" ({job.stepNote})" if job.stepNote else ""
+        return f"Neva-Touch Scheduler: converged{detail}, awaiting sibling conformers."
     if outcome == RERUN:
+        reason = job.stepNote or "out of optimizer steps"
+        if job.stepKind and job.stepKind != "outOfSteps":
+            return (f"Neva-Touch Scheduler re-ran stage {job.stepStage} ({reason}): "
+                    f"{job.nextJob}, attempt {job.stepCount} of {Defaults.ntsReRunLimit}.")
         return (f"Neva-Touch Scheduler re-ran stage {job.stepStage} from its last geometry (out of optimizer steps): "
                 f"{job.nextJob}, re-run {job.stepCount} of {Defaults.ntsReRunLimit}.")
     if outcome == GAVE_UP:
         reRuns = job.stepCount - 1
+        cause = job.stepNote or "ran out of optimizer steps"
+        if job.stepKind and job.stepKind != "outOfSteps":
+            return f"Neva-Touch Scheduler stopped ({cause}) after {reRuns} re-run{'s' if reRuns != 1 else ''}."
         return (f"Neva-Touch Scheduler stopped: stage {job.stepStage} ran out of optimizer steps "
                 + (f"on all {reRuns} re-run{'s' if reRuns != 1 else ''}." if reRuns > 0
                    else "(re-runs are off: ntsReRunLimit is 0)."))
+    if outcome == HALTED:
+        detail = f": {job.stepNote}" if job.stepNote else ""
+        return f"Neva-Touch Scheduler halted before {job.nevaTouch}{detail}."
     if outcome == FAILED:
         tried = f"re-run of stage {job.stepStage}" if job.stepStage else job.nevaTouch
         return f"Neva-Touch Scheduler couldn't submit the {tried}" + (f": {job.stepNote}." if job.stepNote else ".")
@@ -628,11 +651,23 @@ def ProgressLines(job: TrackedJob) -> list[str]:
 def NevaTouchLine(job: TrackedJob) -> str:
     """'Neva-Touch Scheduler: Then SP' (or Submitted 8a_SP (ID 123456), ...) for a job with a step."""
     if job.stepOutcome == SUBMITTED:
-        state = f"Submitted {job.nextJob}"
+        if len(job.nextJobs) > 1:
+            preview = ", ".join(job.nextJobs[:3]) + ("..." if len(job.nextJobs) > 3 else "")
+            state = f"Submitted {len(job.nextJobs)} jobs ({preview})"
+        else:
+            state = f"Submitted {job.nextJob}"
+    elif job.stepOutcome == DEDUPED:
+        state = f"Skipped SP ({job.stepNote})" if job.stepNote else "Skipped SP (Duplicate)"
+    elif job.stepOutcome == AWAITING_BARRIER:
+        state = f"Awaiting Barrier ({job.stepNote})" if job.stepNote else "Awaiting Barrier"
     elif job.stepOutcome == RERUN:
-        state = f"Re-ran Stage {job.stepStage} as {job.nextJob}, {job.stepCount} of {Defaults.ntsReRunLimit}"
+        why = f" ({job.stepNote})" if job.stepKind and job.stepKind != "outOfSteps" and job.stepNote else ""
+        state = f"Re-ran Stage {job.stepStage}{why} as {job.nextJob}, {job.stepCount} of {Defaults.ntsReRunLimit}"
     elif job.stepOutcome == GAVE_UP:
-        state = f"Stopped (Out of Re-runs on Stage {job.stepStage})"
+        state = (f"Stopped ({job.stepNote})" if job.stepKind and job.stepKind != "outOfSteps" and job.stepNote
+                 else f"Stopped (Out of Re-runs on Stage {job.stepStage})")
+    elif job.stepOutcome == HALTED:
+        state = f"Halted (No {job.nevaTouch}: {job.stepNote})" if job.stepNote else f"Halted (No {job.nevaTouch})"
     elif job.stepOutcome == FAILED:
         state = f"Couldn't Submit the {f'Re-run of Stage {job.stepStage}' if job.stepStage else job.nevaTouch}"
     elif job.stepOutcome == STOPPED:
@@ -661,7 +696,7 @@ def JobRecord(job: TrackedJob) -> dict:
                   if value not in ("", None)}
                          for number, stage in enumerate(job.stages, job.firstStage)],
               "nevaTouch": NevaTouchLine(job) if job.nevaTouch else "", "nextJob": job.nextJob,
-              "cancelled": job.cancelled or None}
+              "nextJobs": job.nextJobs, "cancelled": job.cancelled or None}
     return {key: value for key, value in record.items() if value not in ("", None, [])}
 
 
@@ -718,6 +753,9 @@ def CancelJobs(jobs: list[TrackedJob]) -> tuple[list[TrackedJob], list[tuple[Tra
         _SaveStore(cancelled)
         NotifyEndings(cancelled)
         RecordEndings(cancelled)
+        if any(job.nevaTouch in (NTS_FANOUT, NTS_BARRIER) for job in cancelled):
+            from . import curse
+            curse.NotifyCancelledJobs(cancelled)
     return cancelled, failures
 
 
@@ -777,49 +815,77 @@ WAIT_CHECK = 10   # seconds between looks, while sleeping, at the store and at w
 # Why a sleep between pings ended
 WAIT_GONE, WAIT_TIMER, WAIT_STORE = "gone", "timer", "store"
 
+def _NextLabels(job: TrackedJob) -> list[str]:
+    labels = list(job.nextJobs) if job.nextJobs else []
+    if job.nextJob and job.nextJob not in labels:
+        labels.append(job.nextJob)
+    return labels
+
+
 def FollowUps(job: TrackedJob, jobs: list[TrackedJob]) -> list[TrackedJob]:
-    """The tracked job a job's Neva-Touch Scheduler step submitted (its SP, or a re-run), if any: the one whose
-    'name (ID id)' is the job's nextJob."""
-    return [other for other in jobs if job.nextJob and job.nextJob == f"{other.name} (ID {other.jobID})"]
+    """The tracked jobs a job's Neva-Touch Scheduler step submitted (1-to-1 SP/rerun or 1-to-N fan-out)."""
+    labels = set(_NextLabels(job))
+    if not labels:
+        return []
+    return [other for other in jobs if f"{other.name} (ID {other.jobID})" in labels]
+
 
 def _StepTaken(job: TrackedJob) -> bool:
     """Whether a job's Neva-Touch Scheduler step is on record (its hook writes it within seconds of the job's end,
     while the job is still in the queue). Couldn't Submit doesn't count: a stalker's fallback takes the step again once
-    the job has left the queue, and its result is the one to report."""
-    return job.ended and bool(job.nevaTouch) and job.stepOutcome not in ("", FAILED)
+    the job has left the queue, and its result is the one to report. Awaiting Barrier stays incomplete until resolved."""
+    return job.ended and bool(job.nevaTouch) and job.stepOutcome not in ("", FAILED, AWAITING_BARRIER)
+
 
 def _WaitDone(job: TrackedJob) -> bool:
     """Whether a wait is over for a job: it's no longer watched, or its Neva-Touch Scheduler step is already taken."""
     return not Watched(job) or _StepTaken(job) or job.cancelled
 
-def _ResolveChain(rootKey: str, byKey: dict[str, TrackedJob],
-                  endedSnapshots: dict[str, TrackedJob]) -> list[TrackedJob]:
-    """Follows a waited root job through any Neva-Touch Scheduler follow-ups (re-runs and SPs) in submission order.
-    Returns [] if the root itself was dismissed before finishing."""
-    current = byKey.get(rootKey) or endedSnapshots.get(rootKey)
-    if current is None:
-        return []
-    chain, seen = [current], {current.key}
-    allJobs = [*byKey.values(), *(job for key, job in endedSnapshots.items() if key not in byKey)]
-    while current.stepOutcome in (SUBMITTED, RERUN) and current.nextJob:
-        nxt = next((other for other in allJobs
-                    if f"{other.name} (ID {other.jobID})" == current.nextJob and other.key not in seen), None)
-        if nxt is None:
-            break
-        chain.append(nxt)
-        seen.add(nxt.key)
-        current = nxt
-    return chain
 
-def _ChainDone(chain: list[TrackedJob]) -> bool:
-    """Whether a chain has reached a terminal state (its current tail job is done and either ended the chain,
-    stopped/failed, wasn't an NTS job, or had its next step dismissed)."""
-    return bool(chain) and _WaitDone(chain[-1])
+def _ResolveTree(rootKey: str, byKey: dict[str, TrackedJob],
+                 endedSnapshots: dict[str, TrackedJob]) -> list[TrackedJob]:
+    """Traverse a waited root job through any 1-to-1 or 1-to-N Neva-Touch Scheduler follow-ups in BFS order.
+    Returns [] if the root itself was dismissed before finishing."""
+    root = byKey.get(rootKey) or endedSnapshots.get(rootKey)
+    if root is None:
+        return []
+    allJobs = [*byKey.values(), *(job for key, job in endedSnapshots.items() if key not in byKey)]
+    byLabel = {f"{job.name} (ID {job.jobID})": job for job in allJobs}
+    tree, seen, queue = [root], {root.key}, [root]
+    while queue:
+        current = queue.pop(0)
+        if current.stepOutcome not in (SUBMITTED, RERUN):
+            continue
+        for label in _NextLabels(current):
+            nxt = byLabel.get(label)
+            if nxt is not None and nxt.key not in seen:
+                seen.add(nxt.key)
+                tree.append(nxt)
+                queue.append(nxt)
+    return tree
+
+
+def _TreeLeaves(tree: list[TrackedJob], allJobs: list[TrackedJob]) -> list[TrackedJob]:
+    """Return leaf nodes of a resolved NTS tree (jobs with no resolved follow-up child in `tree`)."""
+    if not tree:
+        return []
+    inTree = {job.key for job in tree}
+    byLabel = {f"{job.name} (ID {job.jobID})": job for job in allJobs if job.key in inTree}
+    leaves: list[TrackedJob] = []
+    for node in tree:
+        hasChild = (node.stepOutcome in (SUBMITTED, RERUN)
+                    and any(lbl in byLabel and byLabel[lbl].key != node.key for lbl in _NextLabels(node)))
+        if not hasChild:
+            leaves.append(node)
+    return leaves or [tree[-1]]
+
 
 def _JobFailed(job: TrackedJob) -> bool:
     """Whether a finished job/chain tail warrants reading its output with `cu -info`."""
-    return not job.cancelled and (not job.termination or job.termination == Defaults.terminationVariants[2]
-                                  or job.stepOutcome in (GAVE_UP, FAILED, STOPPED))
+    if job.cancelled or job.stepOutcome in (DEDUPED, AWAITING_BARRIER):
+        return False
+    return (not job.termination or job.termination == Defaults.terminationVariants[2]
+            or job.stepOutcome in (GAVE_UP, FAILED, STOPPED, HALTED))
 
 def _DeduplicateJobs(jobs: list[TrackedJob]) -> list[TrackedJob]:
     seen, unique = set(), []
@@ -909,12 +975,17 @@ def Wait(names: list[str], mode: str = WAIT_CHAIN) -> list[TrackedJob]:
             trigger = bool(ended)
             allDismissed = not any(key in byKey for key in waited)
         else:
-            chains = {key: _ResolveChain(key, byKey, endedSnapshots) for key in waited}
-            for chain in chains.values():
-                for job in chain:
+            chains = {key: _ResolveTree(key, byKey, endedSnapshots) for key in waited}
+            for tree in chains.values():
+                for job in tree:
                     if _WaitDone(job):
                         endedSnapshots[job.key] = job
-            doneKeys = [key for key in waited if chains[key] and _ChainDone(chains[key])]
+            allInTrees = [*byKey.values(), *(job for key, job in endedSnapshots.items() if key not in byKey)]
+            treeLeaves = {key: _TreeLeaves(chains[key], allInTrees) for key in waited}
+            if mode == WAIT_CHAIN:
+                doneKeys = [key for key in waited if any(_WaitDone(leaf) for leaf in treeLeaves[key])]
+            else:
+                doneKeys = [key for key in waited if treeLeaves[key] and all(_WaitDone(leaf) for leaf in treeLeaves[key])]
             dismissedCount = sum(1 for key in waited if not chains[key])
             trigger = bool(doneKeys) if mode == WAIT_CHAIN else (
                 len(doneKeys) + dismissedCount == len(waited) and bool(doneKeys))
@@ -953,18 +1024,22 @@ def Wait(names: list[str], mode: str = WAIT_CHAIN) -> list[TrackedJob]:
         remaining = [job for job in reportJobs if not _WaitDone(job)]
         endedEntries = [{"name": job.name, "jobId": job.jobID, "message": EndingMessage(job)} for job in ended]
     else:
-        endedChains = [chains[key] for key in doneKeys]
-        ended = _DeduplicateJobs([chain[-1] for chain in endedChains])
-        doneSet = set(doneKeys)
-        remaining = _DeduplicateJobs([chains[key][-1] for key in waited if chains[key] and key not in doneSet])
+        endedTrees = [chains[key] for key in doneKeys]
+        allInTrees = [*byKey.values(), *(job for key, job in endedSnapshots.items() if key not in byKey)]
+        endedLeaves = [_TreeLeaves(tree, allInTrees) for tree in endedTrees]
+        ended = _DeduplicateJobs([leaf for leaves in endedLeaves for leaf in leaves
+                                  if mode == WAIT_ALL or _WaitDone(leaf)])
+        remaining = _DeduplicateJobs([leaf for key in waited for leaf in _TreeLeaves(chains[key], allInTrees)
+                                      if not _WaitDone(leaf)])
         reportJobs = _DeduplicateJobs([job for key in waited for job in chains[key]])
         endedEntries = []
-        for chain in endedChains:
-            tail = chain[-1]
-            entry: dict = {"name": tail.name, "jobId": tail.jobID, "message": EndingMessage(tail)}
-            if len(chain) > 1:
-                entry["chain"] = [job.jobID for job in chain]
-            endedEntries.append(entry)
+        for tree, leaves in zip(endedTrees, endedLeaves):
+            doneLeaves = [leaf for leaf in leaves if mode == WAIT_ALL or _WaitDone(leaf)]
+            for tail in doneLeaves or [tree[-1]]:
+                entry: dict = {"name": tail.name, "jobId": tail.jobID, "message": EndingMessage(tail)}
+                if len(tree) > 1:
+                    entry["chain"] = [job.jobID for job in tree]
+                endedEntries.append(entry)
 
     if reason == "ended":
         unit = "job" if mode == WAIT_ANY else "chain"

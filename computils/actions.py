@@ -38,18 +38,22 @@ class Action(Enum):
     CANCEL           = "cancel"     # -cancel: cancel tracked jobs (stalk.Cancel)
     SCRAPE           = "scrape"     # -scrape: a bounded regex search of files (fileops.ExtractMatches), read-only
     CONFIG           = "config"     # -config: inspect or edit project-level config (.computils/)
+    GENNBO           = "gennbo"     # -gennbo: extract .nbo / patch .47 or run standalone GenNBO on SLURM
+    CURSE            = "curse"      # -curse: Reaction Sequence Engine (CREST -> Opt/TS -> Dedupe -> SP)
 
 # Actions that submit SLURM jobs, which -st can follow
-JOB_ACTIONS = (Action.RUN, Action.SINGLE_POINT, Action.BENCHMARK, Action.CUBE, Action.RERUN, Action.CREST)
+JOB_ACTIONS = (Action.RUN, Action.SINGLE_POINT, Action.BENCHMARK, Action.CUBE, Action.RERUN, Action.CREST,
+               Action.GENNBO, Action.CURSE)
 
 # Actions that take a batch of files (IntentDraft.Validate, and the TUI's Continue)
 FILE_ACTIONS = (Action.RUN, Action.SINGLE_POINT, Action.BENCHMARK, Action.CUBE, Action.RERUN, Action.FORM_CHECK,
-                Action.GOODVIBES, Action.INFO, Action.OPTIMIZE, Action.XYZ, Action.CREST, Action.SCRAPE)
+                Action.GOODVIBES, Action.INFO, Action.OPTIMIZE, Action.XYZ, Action.CREST, Action.SCRAPE, Action.GENNBO,
+                Action.CURSE)
 
-# The Neva-Touch Scheduler's steps: what a job's hook does once the job ends. SP submits the single point (an opt's);
-# DONE ends the chain (the single point's own hook only reports)
-NTS_SP, NTS_DONE = "SP", "Done"
-NTS_STEPS = (NTS_SP, NTS_DONE)
+# The Neva-Touch Scheduler's steps: what a job's hook does once the job ends.
+# FANOUT fans CREST conformers into N Opts; BARRIER collects N Opts into M unique SPs; SP submits 1->1 SP; DONE ends.
+NTS_FANOUT, NTS_BARRIER, NTS_SP, NTS_DONE = "Fanout", "Barrier", "SP", "Done"
+NTS_STEPS = (NTS_FANOUT, NTS_BARRIER, NTS_SP, NTS_DONE)
 
 # Wait modes for `cu -st --wait --wait-mode`: when to wake up
 WAIT_ANY, WAIT_CHAIN, WAIT_ALL = "any", "chain", "all"

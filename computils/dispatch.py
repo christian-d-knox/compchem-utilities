@@ -20,7 +20,7 @@ from .intent    import (
     FirstTimeSetupIntent, UpdateIntent, PluginUpdateIntent, InitProjectIntent, ProfileIntent, RefreshIntent, StalkIntent,
     AttributionsIntent, NevaTouchIntent, EnvironmentIntent, InfoIntent, MethodsIntent, OptimizationIntent, SIIntent,
     CancelIntent, ScrapeIntent, ConfigIntent,
-    AgentIntent, XyzIntent, CrestIntent,
+    AgentIntent, XyzIntent, CrestIntent, GenNboIntent, CurseIntent,
 )
 from .          import agent
 
@@ -39,6 +39,8 @@ def Dispatch(intent: Intent) -> list[TrackedJob]:
         case ReRunIntent():           return _DispatchReRun(intent)
         case OptimizationIntent():    return _DispatchOptimize(intent)
         case CrestIntent():           return _DispatchCrest(intent)
+        case GenNboIntent():          return _DispatchGenNbo(intent)
+        case CurseIntent():           return _DispatchCurse(intent)
         case FormCheckIntent():       _DispatchFormCheck(intent)
         case ExcelIntent():           _DispatchExcel(intent)
         case GoodVibesIntent():       _DispatchGoodVibes(intent)
@@ -678,7 +680,13 @@ def _DispatchOptimizeEntries(entries, sourcePath: Path, intent: OptimizationInte
 
         path.write_text(job.InputText(), encoding="utf-8", newline="\n")
         agent.Written(path)
-        job.WriteChain(path)
+        job.WriteChain(
+            path,
+            gates=not intent.noGates,
+            expectedConstraints=list(entry.constraints or ()),
+            isTs=(entry.structureType == "TS") if entry.structureType else None,
+            expectedSpin=spin.value,
+        )
         spinText = "Open Shell" if multiplicity > 1 else spin.name
         _OptimizeResultRecord(job, path, label, charge, multiplicity, spin, spinText, then, build, molecule)
         writtenJobs.append((job, path))
@@ -687,7 +695,9 @@ def _DispatchOptimizeEntries(entries, sourcePath: Path, intent: OptimizationInte
         return []
     trackedJobs: list[TrackedJob] = []
     for job, path in writtenJobs:
-        runJob(Molecule(path, path.stem, 0, 0, 0, path.suffix, path.stem), job.Draft(path).Finalize(), trackedJobs)
+        draft = job.Draft(path)
+        draft.noGates = intent.noGates
+        runJob(Molecule(path, path.stem, 0, 0, 0, path.suffix, path.stem), draft.Finalize(), trackedJobs)
     submitted = _AfterSubmission(trackedJobs)
     if agent.dryRun:
         command = [arg for arg in sys.argv[1:] if arg != "--dry-run"]
@@ -851,11 +861,11 @@ def _DispatchOptimize(intent: OptimizationIntent) -> list[TrackedJob]:
     with open(path, "w") as jobInput:
         jobInput.write(job.InputText())
     agent.Written(path)
-    job.WriteChain(path)
+    job.WriteChain(path, gates=not intent.noGates, expectedSpin=spin.value)
     spinText = "Open Shell" if multiplicity > 1 else spin.name + (f" ({spinReason})" if spinReason and not intent.spin else "")
     _OptimizeResultRecord(job, path, label, charge, multiplicity, spin, spinText, then, build, molecule)
     draft = job.Draft(path)
-    draft.stalk, draft.stalkLoop = intent.stalk, intent.stalkLoop
+    draft.stalk, draft.stalkLoop, draft.noGates = intent.stalk, intent.stalkLoop, intent.noGates
     submitted = _DispatchRun(draft.Finalize())
     if agent.dryRun:
         command = [arg for arg in sys.argv[1:] if arg != "--dry-run"]
@@ -1089,8 +1099,34 @@ def _DispatchStalk(intent: StalkIntent) -> None:
 # ─── Read-only dispatchers (for people and agents alike) ──────────────
 
 def _DispatchScrape(intent: ScrapeIntent) -> None:
-    """`cu -scrape`: each file's matching lines (one map each), bounded; printed as file:line headers for people and
-    one result per file for --json. A file without a match is a skip, so nothing found anywhere is exit 5."""
+    """`cu -scrape`: regex (`--find`) or structured NBO (`--nbo`) queries over files via mmap."""
+    if intent.nboProp:
+        from .nbo import ParseAtomSpec, ParsePairSpec, QueryNbo
+        atoms = ParseAtomSpec(intent.atoms)
+        donor = ParseAtomSpec(intent.donor)
+        acceptor = ParseAtomSpec(intent.acceptor)
+        pair = ParsePairSpec(intent.pair)
+        for path in intent.files:
+            p = Path(path)
+            if not p.is_file():
+                agent.Skip(str(path), "No such file")
+                continue
+            try:
+                res = QueryNbo(p, intent.nboProp, atoms=atoms, donor=donor, acceptor=acceptor,
+                               pair=pair, spin=intent.nboSpin, minVal=intent.minVal, top=intent.top)
+            except (OSError, ValueError) as error:
+                agent.Skip(str(path), str(error))
+                continue
+            rows = res.get("rows")
+            if rows is not None and not rows and not res.get("totals"):
+                agent.Skip(str(path), f"No matching {intent.nboProp} NBO entries")
+                continue
+            console.print(f"[operation]{p.name} ({res.get('nboVersion', 'NBO')}: {intent.nboProp})[/operation]")
+            if rows:
+                console.print(f"[info]  Showing {len(rows)} of {res.get('total', len(rows))} entry/ies.[/info]")
+            agent.Result({"file": str(p.resolve()), **res})
+        return
+
     from .fileops import ExtractFrom, ExtractMatches, ScrapePattern
     pattern = ScrapePattern(intent.find, intent.case)[0]
     until = ScrapePattern(intent.until, intent.case)[0] if intent.until else None
@@ -1114,17 +1150,69 @@ def _DispatchScrape(intent: ScrapeIntent) -> None:
         agent.Result({"file": str(Path(path).resolve()), **found})
 
 
+def _DispatchGenNbo(intent: GenNboIntent) -> list[TrackedJob]:
+    """`cu -gennbo`: `--extract` slices `<name>.nbo` & patches `.47`, else submits standalone GenNBO on SLURM."""
+    from .nbo import RunGenNboJob, SyncNboArtifacts
+    if intent.extract:
+        for path in intent.files:
+            p = Path(path)
+            if not p.is_file():
+                agent.Skip(str(path), "No such file")
+                continue
+            res = SyncNboArtifacts(p)
+            if "error" in res:
+                agent.Skip(str(path), res["error"])
+                continue
+            agent.Written(Path(res["nboFile"]))
+            if res.get("patched47") and res.get("archive47"):
+                agent.Written(Path(res["archive47"]))
+            console.print(f"[good]Extracted {Path(res['nboFile']).name}"
+                          + (f" and patched {Path(res['archive47']).name}" if res.get("patched47") else "")
+                          + ".[/good]")
+            agent.Result(res)
+        return []
+
+    trackedJobs: list[TrackedJob] = []
+    for path in intent.files:
+        p = Path(path)
+        res = RunGenNboJob(p, keywords=intent.keywords, cpus=intent.cpus or 1, memoryRatio=intent.memoryRatio,
+                           wallTime=intent.wallTime, partition=intent.partition, cluster=intent.cluster,
+                           trackedJobs=trackedJobs)
+        if res is not None:
+            agent.Result(res)
+    if trackedJobs:
+        return _AfterSubmission(trackedJobs)
+    if agent.dryRun:
+        command = [arg for arg in sys.argv[1:] if arg != "--dry-run"]
+        agent.Next(agent.CommandLine(command), "Submit standalone GenNBO SLURM job(s).", show=False)
+    return []
+
+
+def _DispatchCurse(intent: CurseIntent) -> list[TrackedJob]:
+    """`cu -curse`: Reaction Sequence Engine end-to-end pipeline (CREST -> Opt/TS -> Dedupe -> SP)."""
+    from .curse import RunCursePipeline
+    tracked = RunCursePipeline(intent)
+    if tracked:
+        return _AfterSubmission(tracked)
+    if agent.dryRun:
+        command = [arg for arg in sys.argv[1:] if arg != "--dry-run"]
+        agent.Next(agent.CommandLine(command), "Submit CURSE Reaction Sequence Engine pipeline.", show=False)
+    return []
+
+
 def _DispatchInfo(intent: InfoIntent) -> None:
     """`cu -info`: each file's facts (one map each), a table for people, records for --json, and what to run next."""
     from rich.table import Table
     from rich.box import SQUARE
     from .analysis import SpcPartners
+    from .diagnose import CollectWarnings, DiagnoseOutput
     from .info import Optimizes
     from .datafile import Facts, ForReport
     table = Table(box=SQUARE, show_lines=False)
     for column in ("File", "Program", "Status", "Formula", "Charge/Mult", "Method", "Energy (Eh)", "Imag.", "Conv."):
         table.add_column(column)
     reRun, singlePoint = [], []
+    diagNotes: list[tuple[str, str]] = []
     for path in intent.files:
         if not Path(path).is_file():
             agent.Skip(str(path), "No such file")
@@ -1139,6 +1227,24 @@ def _DispatchInfo(intent: InfoIntent) -> None:
         facts = ForReport(facts)
         if dataFile is not None:
             facts["dataFile"] = str(dataFile)
+        if facts.get("kind") == "output":
+            from .nbo import HasNbo, ParseNboSummary
+            if HasNbo(Path(path)):
+                nboMeta = ParseNboSummary(Path(path))
+                if nboMeta:
+                    compact = {k: v for k, v in nboMeta.items() if k not in ("npa", "wibergTotals")}
+                    if "npa" in nboMeta:
+                        compact["npaAtoms"] = len(nboMeta["npa"])
+                    facts["nbo"] = compact
+            diag = DiagnoseOutput(Path(path), facts=facts)
+            if diag is not None:
+                facts["diagnosis"] = diag.ToDict()
+                diagNotes.append(("error", f"{facts['file']} [{diag.code}]: {diag.summary}"))
+            warnings = CollectWarnings(Path(path), facts=facts)
+            if warnings:
+                facts["warnings"] = [w.ToDict() for w in warnings]
+                for w in warnings:
+                    diagNotes.append(("warning", f"{facts['file']} [{w.code}]: {w.summary}"))
         agent.Result(facts)
         if "electronProblem" in facts:
             agent.Warn(f"{facts['file']}: {facts['electronProblem']} (charge {facts['charge']}, multiplicity "
@@ -1172,6 +1278,8 @@ def _DispatchInfo(intent: InfoIntent) -> None:
               and SpcPartners([Path(path)], Defaults.singlePointExtra.lstrip("_"))[2]):
             singlePoint.append(name)
     console.print(table)
+    for level, text in diagNotes:
+        console.print(f"[{level}]{escape(text)}[/{level}]")
     if reRun:
         agent.Next(agent.CommandLine(["-re", *reRun]), "These ended with an error or ran out of optimizer steps.")
     if singlePoint:

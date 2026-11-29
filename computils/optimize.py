@@ -373,10 +373,19 @@ class OptimizationJob:
     def path(self) -> Path:
         return Path.cwd() / fileCreation(self.name, self.extension)
 
-    def WriteChain(self, path: Path) -> None:
+    def WriteChain(self, path: Path, *, gates: bool = True, expectedConstraints: list[str] | None = None,
+                   isTs: bool | None = None, expectedSpin: str = "") -> None:
         """The chain file beside the saved input (nevatouch.ChainPath), whose next step the job's hook submits."""
         if self.then is not None:
-            WriteChain(ChainPath(path.resolve()), [self.then.ChainStep()])
+            step = self.then.ChainStep()
+            step.gates = gates
+            if expectedConstraints:
+                step.expectedConstraints = list(expectedConstraints)
+            if isTs is not None:
+                step.isTs = isTs
+            if expectedSpin:
+                step.expectedSpin = expectedSpin
+            WriteChain(ChainPath(path.resolve()), [step])
 
     def Draft(self, path: Path) -> IntentDraft:
         """Run as Written for the saved input, with the Neva-Touch Scheduler's step: its chain file (WriteChain) names

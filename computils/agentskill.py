@@ -71,17 +71,36 @@ COMMANDS = [
                  "record, a staged one's in `stages` (an input's `stages` only lists what each runs), and dataFile; "
                  "next: cu -re / cu -sp suggestions.",
                  summary="Parse outputs/inputs/.cueif: status, charge/mult, spin, route, energy, freq, convergence, constraints, tsEigenvector."),
-    AgentCommand("scrape", ("scrape", "find", "latest", "earliest", "all", "after", "before", "until", "case"),
+    AgentCommand("scrape", ("scrape", "find", "latest", "earliest", "all", "after", "before", "until", "case",
+                            "nbo", "atoms", "donor", "acceptor", "pair", "nbo_min", "nbo_spin", "top"),
                  Action.SCRAPE,
-                 "Lines of a file matching a regular expression, for a value -info doesn't report (an output read once, "
-                 "never whole): the last match by default, or --earliest N / --latest N / --all (capped); --after N / "
-                 "--before N lines around each, or --until REGEX for a table's block (capped). Case-insensitive unless "
-                 "--case. Put the value in a group to get it as printed. Recipe: read-other-values.",
-                 "-scrape 8a_SP.out --find 'T1 diagnostic\\s+\\.*\\s+(\\S+)' --json",
-                 "One record per file: matches [{line, text, groups}] (groups as captured), total (every matching "
-                 "line, except with --earliest), truncated when a block hit the line limit. A file without a match is "
-                 "skipped (exit 5 when none matched).",
-                 summary="Bounded regex search in files (--earliest/--latest/--all, --after/--before/--until) for values -info omits."),
+                 "Bounded regex (`--find`) or structured NBO (`--nbo npa|e2|steric|wiberg|nlmo|summary`) search in "
+                 "files via mmap (never read whole outputs): supports `--atoms`, `--donor`, `--acceptor`, `--pair`, "
+                 "`--min`, `--nbo-spin`, and `--top` for NBO queries, or `--latest`/`--earliest`/`--all`/`--until` "
+                 "for regex queries. Recipes: read-other-values, nbo.",
+                 "-scrape 8a_SP.out --nbo e2 --donor 1 --min 5.0 --top 20 --json",
+                 "For --find: matches [{line, text, groups}]. For --nbo: {property, nboVersion, total, rows} "
+                 "(and totals for wiberg).",
+                 summary="Bounded mmap regex (--find) or NBO property (--nbo npa|e2|steric|wiberg|nlmo|summary) queries."),
+    AgentCommand("gennbo", ("gennbo", "keywords", "extract", "cpus", "memory"), Action.GENNBO,
+                 "Extract standalone <name>.nbo and patch <name>.47 keywords (stripping ARCHIVE) from Gaussian -nbo "
+                 "outputs (`--extract`), or run standalone GenNBO on .47 archives as a tracked 1-core SLURM job.",
+                 "-gennbo 7aSin.47 --keywords 'STERIC BNDIDX PLOT' --dry-run --json",
+                 "For --extract: {nboFile, archive47, patched47, keywords}. For SLURM run: {archive47, nboFile, script, "
+                 "keyline, cpus, memoryGB, wallTime}; submitted[].",
+                 summary="Extract .nbo / patch .47 (`--extract`) or run standalone GenNBO on .47 archives via SLURM."),
+    AgentCommand("curse", ("curse", "skip_crest", "dedupe", "crest_method", "ts_hessian", "structure_type"),
+                 Action.CURSE,
+                 "CompUtils Reaction Sequence Engine (CURSE): run SMILES/.xyz/.cueif/CREST.out through the full DAG "
+                 "pipeline (optional CREST -> NTS 1->N Opt/ModRed/Stab/OptTS -> N->M energy+RMSD conformer dedup "
+                 "barrier -> Gaussian Stable=Opt or ORCA STABPerform SP). Respects per-entry `Skip CREST:` in .cueif "
+                 "and `--skip-crest`, keeps `--ts-hessian readfc|calcfc` for closed-shell TSs (open-shell TSs always "
+                 "enforce `calcfc` after `Stab`), and never auto-runs GoodVibes. Follow with `-st --wait --wait-mode "
+                 "all --json`. Recipe: curse.",
+                 "-curse batch.cueif --top 10 --ewin 5.0 --dry-run --json",
+                 "Per species plan/results: {species, mode, manifest, crestJob, optRoute, modredLines, spRoute, "
+                 "spBlocks, dedupe, goodvibesAuto}; submitted[].",
+                 summary="End-to-end RSE pipeline (`cu -curse`): CREST -> Opt/ModRed/Stab/OptTS -> Dedupe -> Gaussian/ORCA SP."),
     AgentCommand("cancel", ("cancel",), Action.CANCEL,
                  "Cancel tracked jobs (IDs, names, or CLUSTER:ID): never scancel. The tracker records it at once, the "
                  "Neva-Touch Scheduler takes no step after a cancelled job, and the ending is notified as any is. "
@@ -108,8 +127,8 @@ COMMANDS = [
                  summary="List active Optimization, Benchmark (SP), and Conformer Search methods (project, else global)."),
     AgentCommand("opt", ("optimize", "method", "route", "charge", "mult", "spin", "name", "cpus", "memory", "modred",
                          "then_sp", "sp_cpus", "sp_memory", "sp_method", "sp_route", "sp_wall_time", "sp_partition",
-                         "sp_cluster", "sp_nbo", "sp_checkpoint", "smiles", "rdkit_conformers", "rdkit_conformer",
-                         "top", "ewin", "write_eif", "int_method", "ts_method"),
+                         "sp_cluster", "sp_nbo", "sp_checkpoint", "no_gates", "smiles", "rdkit_conformers",
+                         "rdkit_conformer", "top", "ewin", "write_eif", "int_method", "ts_method"),
                  Action.OPTIMIZE,
                  "Write and submit optimizations: a single molecule (an .xyz, prior input/output, or --smiles 'SMILES' "
                  "--name NAME), a .cueif batch file (--int-method/--ts-method map Intermediate/TS entries; TS entries "
@@ -157,7 +176,7 @@ COMMANDS = [
                  "-b 8a.out --dry-run --json", "written[], submitted[], skipped[] per method variant.",
                  tui=(f"action-{Action.BENCHMARK.value}",),
                  summary="Write/submit one single point per Benchmark Method (-ovr N, --cpus/--memory)."),
-    AgentCommand("rerun", ("rerun", "route", "method", "constrain", "force_constant"), Action.RERUN,
+    AgentCommand("rerun", ("rerun", "route", "method", "constrain", "force_constant", "no_gates"), Action.RERUN,
                  "Re-run jobs from their last geometry, with the route they ran, or a corrected one (--route ROUTE, "
                  "or --method NAME: an Optimization Method). This is how a bad or mistaken output is fixed: the "
                  "re-run is named 8a_re, 8a_re2... (past any name with an output), so it feeds the species' data "
@@ -274,7 +293,8 @@ COMMANDS = [
     AgentCommand("refresh", ("refresh",), Action.REFRESH, "Rewrite the config files in the current layout.",
                  agent=False, why="config is edited by people, in the TUI's Config"),
     AgentCommand("tui", ("tui",), None, "The TUI.", agent=False, why="it is for a person at a terminal"),
-    AgentCommand("neva-touch", ("neva_touch",), Action.NEVA_TOUCH, "A job's Neva-Touch Scheduler hook.", hidden=True),
+    AgentCommand("neva-touch", ("neva_touch", "no_gates", "rerun_counts"), Action.NEVA_TOUCH,
+                 "A job's Neva-Touch Scheduler hook.", hidden=True),
 ]
 
 # Flags any command takes, and hidden ones (argparse.SUPPRESS: never listed, never checked)

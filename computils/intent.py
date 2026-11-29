@@ -65,11 +65,15 @@ class JobIntent(Intent):
     memoryRatio:     Optional[float] = None
     reRuns:          int             = 0
     firstStage:      int             = 1
+    noGates:         bool            = False
+    rerunCounts:     str             = ""
     wallTime:        Optional[str]   = None
     partition:       Optional[str]   = None
     cluster:         Optional[str]   = None
     chain:           Optional[str]   = None
     thenSteps:       list            = field(default_factory=list)
+    noGates:         bool            = False
+    rerunCounts:     str             = ""
 
 
 @dataclass
@@ -99,7 +103,8 @@ class RunIntent(JobIntent):
 class SinglePointIntent(JobIntent):
     """`cu -sp <pattern>` — generate single-point input, then submit. route: a method entry as written (`--route`, a
     Neva-Touch Scheduler chain step's); None: Single Point Methods' entry indexOverride (-ovr, default 0)."""
-    route: Optional[str] = None
+    route:  Optional[str] = None
+    blocks: list[str]     = field(default_factory=list)
 
 
 @dataclass
@@ -239,6 +244,8 @@ class NevaTouchIntent(Intent):
     partition:   Optional[str]   = None
     cluster:     Optional[str]   = None
     chain:       Optional[str]   = None   # the job's chain file: its next step is what this step submits
+    noGates:     bool            = False
+    rerunCounts: str             = ""
 
 
 @dataclass
@@ -297,6 +304,7 @@ class OptimizationIntent(Intent):
     writeEif:     Optional[str]   = None
     intMethod:    Optional[str]   = None
     tsMethod:     Optional[str]   = None
+    noGates:      bool            = False
     stalk:        bool            = False
     stalkLoop:    bool            = False
 
@@ -388,16 +396,80 @@ class CancelIntent(Intent):
 
 @dataclass
 class ScrapeIntent(Intent):
-    """`cu -scrape FILE... --find REGEX` — the lines each file has matching a regex (fileops.ExtractMatches), bounded:
-    the last N (default 1), the first N, or all (capped); with lines around each, or each one's block --until a line."""
-    files:  list[Path]
-    find:   str
-    last:   Optional[int] = 1
-    first:  Optional[int] = None
-    after:  int           = 0
-    before: int           = 0
-    until:  Optional[str] = None
-    case:   bool          = False
+    """`cu -scrape FILE...` — regex (`--find`) or structured NBO (`--nbo`) queries over files, bounded and mmap-fast."""
+    files:    list[Path]
+    find:     Optional[str]   = None
+    last:     Optional[int]   = 1
+    first:    Optional[int]   = None
+    after:    int             = 0
+    before:   int             = 0
+    until:    Optional[str]   = None
+    case:     bool            = False
+    nboProp:  Optional[str]   = None
+    atoms:    Optional[str]   = None
+    donor:    Optional[str]   = None
+    acceptor: Optional[str]   = None
+    pair:     Optional[str]   = None
+    minVal:   Optional[float] = None
+    nboSpin:  str             = "all"
+    top:      Optional[int]   = None
+
+
+@dataclass
+class GenNboIntent(Intent):
+    """`cu -gennbo FILE...` — extract `.nbo`/patch `.47` (`--extract`), or run standalone GenNBO via SLURM."""
+    files:       list[Path]
+    keywords:    Optional[str]   = None
+    extract:     bool            = False
+    cpus:        Optional[int]   = None
+    memoryRatio: Optional[float] = None
+    wallTime:    Optional[str]   = None
+    partition:   Optional[str]   = None
+    cluster:     Optional[str]   = None
+    stalk:       bool            = False
+    stalkLoop:   bool            = False
+
+
+@dataclass
+class CurseIntent(Intent):
+    """`cu -curse [FILE ...]` — Reaction Sequence Engine end-to-end pipeline (CREST -> Opt/TS -> Dedupe -> SP)."""
+    files:           list[Path]      = field(default_factory=list)
+    smiles:          Optional[str]   = None
+    name:            Optional[str]   = None
+    rdkitConformers: Optional[int]   = None
+    rdkitConformer:  int             = 1
+    method:          Optional[str]   = None
+    intMethod:       Optional[str]   = None
+    tsMethod:        Optional[str]   = None
+    crestMethod:     Optional[str]   = None
+    spMethod:        Optional[str]   = None
+    spRoute:         Optional[str]   = None
+    charge:          Optional[int]   = None
+    multiplicity:    Optional[int]   = None
+    spin:            Optional[str]   = None
+    structureType:   Optional[str]   = None
+    constrain:       list[str]       = field(default_factory=list)
+    forceConstant:   Optional[float] = None
+    top:             Optional[int]   = None
+    ewin:            Optional[float] = None
+    skipCrest:       Optional[bool]  = None
+    dedupe:          Optional[bool]  = None
+    tsHessian:       Optional[str]   = None
+    cpus:            Optional[int]   = None
+    memoryRatio:     Optional[float] = None
+    wallTime:        Optional[str]   = None
+    partition:       Optional[str]   = None
+    cluster:         Optional[str]   = None
+    spCpus:          Optional[int]   = None
+    spMemoryRatio:   Optional[float] = None
+    spWallTime:      Optional[str]   = None
+    spPartition:     Optional[str]   = None
+    spCluster:       Optional[str]   = None
+    spNbo:           bool            = False
+    spCheckpoint:    bool            = False
+    noGates:         bool            = False
+    stalk:           bool            = False
+    stalkLoop:       bool            = False
 
 
 @dataclass
@@ -468,6 +540,8 @@ class IntentDraft:
     nevaTouchJob:    str             = ""
     reRuns:          int             = 0
     firstStage:      int             = 1
+    noGates:         bool            = False
+    rerunCounts:     str             = ""
 
     # A job's own SLURM settings (JobIntent's; None: the config's), and its Neva-Touch Scheduler chain file
     wallTime:        Optional[str]   = None
@@ -476,6 +550,7 @@ class IntentDraft:
     chain:           Optional[str]   = None
     # SP: a method entry as written instead of Single Point Methods' (--route with -sp); -re: a corrected route
     route:           Optional[str]   = None
+    blocks:          list[str]       = field(default_factory=list)
     # -re: an Optimization Method by name for the corrected route (--method with -re)
     reRunMethod:     Optional[str]   = None
 
@@ -539,14 +614,25 @@ class IntentDraft:
     spinStates:      list[str] = field(default_factory=list)
     unsetSpinStates: list[str] = field(default_factory=list)
 
-    # SCRAPE: the regex, which matches (scrapeLast None and scrapeFirst None: all), lines around each, its block's end
-    scrapeFind:   Optional[str] = None
-    scrapeLast:   Optional[int] = 1
-    scrapeFirst:  Optional[int] = None
-    scrapeAfter:  int           = 0
-    scrapeBefore: int           = 0
-    scrapeUntil:  Optional[str] = None
-    scrapeCase:   bool          = False
+    # SCRAPE: regex (--find) or NBO property query (--nbo)
+    scrapeFind:        Optional[str]   = None
+    scrapeLast:        Optional[int]   = 1
+    scrapeFirst:       Optional[int]   = None
+    scrapeAfter:       int             = 0
+    scrapeBefore:      int             = 0
+    scrapeUntil:       Optional[str]   = None
+    scrapeCase:        bool            = False
+    scrapeNboProp:     Optional[str]   = None
+    scrapeNboAtoms:    Optional[str]   = None
+    scrapeNboDonor:    Optional[str]   = None
+    scrapeNboAcceptor: Optional[str]   = None
+    scrapeNboPair:     Optional[str]   = None
+    scrapeNboMin:      Optional[float] = None
+    scrapeNboSpin:     str             = "all"
+
+    # GENNBO: standalone GenNBO SLURM runner / .nbo extractor
+    gennboKeywords: Optional[str] = None
+    gennboExtract:  bool          = False
 
     # AGENT
     agentTopic:      str = ""
@@ -596,6 +682,13 @@ class IntentDraft:
     optIntMethod:    Optional[str]   = None
     optTsMethod:     Optional[str]   = None
 
+    # CURSE (Reaction Sequence Engine)
+    curseSkipCrest:     Optional[bool] = None
+    curseDedupe:        Optional[bool] = None
+    curseCrestMethod:   Optional[str]  = None
+    curseTsHessian:     Optional[str]  = None
+    curseStructureType: Optional[str]  = None
+
     # This validates the fields for an Action() wants from its Intent()
     def Validate(self) -> list[str]:
         """Return human-readable errors. Empty list means valid."""
@@ -608,8 +701,8 @@ class IntentDraft:
             errors.append("No matching files for the given pattern.")
 
         if self.smiles is not None:
-            if self.action not in (Action.OPTIMIZE, Action.XYZ, Action.CREST):
-                errors.append("--smiles goes with -opt, -xyz or -crest.")
+            if self.action not in (Action.OPTIMIZE, Action.XYZ, Action.CREST, Action.CURSE):
+                errors.append("--smiles goes with -opt, -xyz, -crest or -curse.")
             elif self.files:
                 errors.append(f"-{self.action.value} takes files or --smiles, not both.")
             elif not self.smiles.strip():
@@ -624,8 +717,8 @@ class IntentDraft:
             if value is not None and value < 1:
                 errors.append(f"{flag} must be 1 or more.")
         if any(value is not None for value in (self.eifTop, self.eifEwin, self.eifWrite)) and self.action not in (
-                Action.OPTIMIZE, Action.XYZ):
-            errors.append("--top, --ewin and --write-eif go with -opt or -xyz.")
+                Action.OPTIMIZE, Action.XYZ, Action.CURSE):
+            errors.append("--top, --ewin and --write-eif go with -opt, -xyz or -curse.")
         if self.eifTop is not None and self.eifTop < 1:
             errors.append(f"--top must be 1 or more (got {self.eifTop}).")
         if self.eifEwin is not None and self.eifEwin < 0:
@@ -646,21 +739,49 @@ class IntentDraft:
 
         if self.action == Action.SCRAPE:
             from .fileops import SCRAPE_MAX_CONTEXT, SCRAPE_MAX_MATCHES, ScrapePattern
-            if not self.scrapeFind:
-                errors.append("-scrape needs --find REGEX (what to look for).")
-            for value, flag in ((self.scrapeLast, "--latest"), (self.scrapeFirst, "--earliest")):
-                if value is not None and not 1 <= value <= SCRAPE_MAX_MATCHES:
-                    errors.append(f"{flag} takes 1 to {SCRAPE_MAX_MATCHES}.")
-            for value, flag in ((self.scrapeAfter, "--after"), (self.scrapeBefore, "--before")):
-                if not 0 <= value <= SCRAPE_MAX_CONTEXT:
-                    errors.append(f"{flag} takes 0 to {SCRAPE_MAX_CONTEXT} lines.")
-            if self.scrapeUntil is not None and (self.scrapeAfter or self.scrapeBefore):
-                errors.append("--until takes a block to a line of its own: not with --after or --before.")
-            for pattern, flag in ((self.scrapeFind, "--find"), (self.scrapeUntil, "--until")):
-                if pattern:
-                    problem = ScrapePattern(pattern, self.scrapeCase)[1]
-                    if problem:
-                        errors.append(f"{flag} isn't a valid regular expression: {problem}.")
+            from .nbo import ParseAtomSpec, ParsePairSpec
+            nboOpts = (self.scrapeNboAtoms, self.scrapeNboDonor, self.scrapeNboAcceptor,
+                       self.scrapeNboPair, self.scrapeNboMin, self.eifTop)
+            if self.scrapeNboProp and self.scrapeFind:
+                errors.append("-scrape takes --find REGEX or --nbo PROPERTY, not both.")
+            elif self.scrapeNboProp:
+                for val, fn in ((self.scrapeNboAtoms, ParseAtomSpec), (self.scrapeNboDonor, ParseAtomSpec),
+                                (self.scrapeNboAcceptor, ParseAtomSpec), (self.scrapeNboPair, ParsePairSpec)):
+                    if val:
+                        try:
+                            fn(val)
+                        except ValueError as error:
+                            errors.append(str(error))
+                if self.eifTop is not None and self.eifTop < 1:
+                    errors.append("--top must be 1 or more.")
+                if self.scrapeNboSpin not in ("closed", "alpha", "beta", "all"):
+                    errors.append(f"--nbo-spin takes closed, alpha, beta, or all (got '{self.scrapeNboSpin}').")
+            else:
+                if any(v is not None for v in nboOpts) or self.scrapeNboSpin != "all":
+                    errors.append("--atoms, --donor, --acceptor, --pair, --min, --top and --nbo-spin go with -scrape --nbo.")
+                if not self.scrapeFind:
+                    errors.append("-scrape needs --find REGEX or --nbo PROPERTY.")
+                for value, flag in ((self.scrapeLast, "--latest"), (self.scrapeFirst, "--earliest")):
+                    if value is not None and not 1 <= value <= SCRAPE_MAX_MATCHES:
+                        errors.append(f"{flag} takes 1 to {SCRAPE_MAX_MATCHES}.")
+                for value, flag in ((self.scrapeAfter, "--after"), (self.scrapeBefore, "--before")):
+                    if not 0 <= value <= SCRAPE_MAX_CONTEXT:
+                        errors.append(f"{flag} takes 0 to {SCRAPE_MAX_CONTEXT} lines.")
+                if self.scrapeUntil is not None and (self.scrapeAfter or self.scrapeBefore):
+                    errors.append("--until takes a block to a line of its own: not with --after or --before.")
+                for pattern, flag in ((self.scrapeFind, "--find"), (self.scrapeUntil, "--until")):
+                    if pattern:
+                        problem = ScrapePattern(pattern, self.scrapeCase)[1]
+                        if problem:
+                            errors.append(f"{flag} isn't a valid regular expression: {problem}.")
+
+        if self.action == Action.GENNBO:
+            if self.gennboExtract and self.gennboKeywords is not None:
+                errors.append("--keywords goes with standalone -gennbo on .47 files, not --extract.")
+            if self.cpus is not None and self.cpus < 1:
+                errors.append("--cpus must be 1 or more.")
+            if self.memoryRatio is not None and self.memoryRatio <= 0:
+                errors.append("--memory must be above 0.")
 
         if self.action == Action.EXCEL and self.excelInputFile is None:
             errors.append("Input file required for Excel conversion.")
@@ -705,10 +826,10 @@ class IntentDraft:
             errors.append(f"-env takes refresh, rebuild or install, then an environment (got '{self.environmentJob}').")
 
         generates = (Action.SINGLE_POINT, Action.BENCHMARK, Action.RERUN, Action.OPTIMIZE, Action.NEVA_TOUCH,
-                     Action.CREST)
+                     Action.CREST, Action.GENNBO, Action.CURSE)
         if (self.cpus is not None or self.memoryRatio is not None) and self.action not in generates:
-            errors.append("--cpus and --memory go with -sp, -b, -re, -opt or -crest (an input as written has its own).")
-        if self.action in (Action.SINGLE_POINT, Action.BENCHMARK, Action.RERUN, Action.CREST):
+            errors.append("--cpus and --memory go with -sp, -b, -re, -opt, -crest, -gennbo or -curse.")
+        if self.action in (Action.SINGLE_POINT, Action.BENCHMARK, Action.RERUN, Action.CREST, Action.CURSE):
             if self.cpus is not None and self.cpus < 1:
                 errors.append("--cpus must be 1 or more.")
             if self.memoryRatio is not None and self.memoryRatio <= 0:
@@ -725,11 +846,11 @@ class IntentDraft:
                               f"{names}), and no Conformer Search Method of that name (for a CREST output: "
                               f"{', '.join(Methods()) or 'none'}).")
 
-        if self.action in (Action.CREST, Action.RERUN):
+        if self.action in (Action.CREST, Action.RERUN, Action.CURSE):
             if self.crestForceConstant is not None and self.crestForceConstant <= 0:
                 errors.append("--force-constant must be above 0.")
         elif self.crestConstrain is not None or self.crestForceConstant is not None:
-            errors.append("--constrain and --force-constant go with -crest (or -re on a CREST output).")
+            errors.append("--constrain and --force-constant go with -crest, -curse (or -re on a CREST output).")
         if self.action == Action.CREST:
             if self.optMethod and self.optRoute:
                 errors.append("-crest takes --method or --route, not both.")
@@ -767,11 +888,22 @@ class IntentDraft:
             for value, flag in ((self.optSpPartition, "--sp-partition"), (self.optSpCluster, "--sp-cluster")):
                 if value is not None and (not value.strip() or any(c.isspace() for c in value)):
                     errors.append(f"{flag} takes one name, with no spaces (got '{value}').")
+        if self.action == Action.CURSE:
+            errors += self.ThenSPProblems()
+            if self.optSpin is not None and self.optSpin not in ("css", "oss", "open"):
+                errors.append(f"--spin takes css, oss, or open (got '{self.optSpin}').")
+            if self.optMultiplicity is not None and self.optMultiplicity < 1:
+                errors.append("--mult must be 1 or more.")
+            if self.curseTsHessian is not None and self.curseTsHessian.lower() not in ("readfc", "calcfc"):
+                errors.append(f"--ts-hessian takes readfc or calcfc (got '{self.curseTsHessian}').")
+            if self.curseStructureType is not None and self.curseStructureType.lower() not in ("intermediate", "ts"):
+                errors.append(f"--structure-type takes intermediate or ts (got '{self.curseStructureType}').")
         if self.route is not None and self.action not in (Action.SINGLE_POINT, Action.RERUN):
             errors.append("--route goes with -opt (its method), -sp (instead of Single Point Methods') or -re (a "
                           "corrected route).")
-        if (self.optIntMethod is not None or self.optTsMethod is not None) and self.action != Action.OPTIMIZE:
-            errors.append("--int-method and --ts-method go with -opt.")
+        if (self.optIntMethod is not None or self.optTsMethod is not None) and self.action not in (
+                Action.OPTIMIZE, Action.CURSE):
+            errors.append("--int-method and --ts-method go with -opt or -curse.")
 
         if self.action == Action.SI_SCRAPER and self.siFree not in ("qh", "g"):
             errors.append(f"--free takes qh or g (got '{self.siFree}').")
@@ -882,7 +1014,7 @@ class IntentDraft:
                     spCluster=self.optSpCluster, spNbo=self.optSpNbo, spCheckpoint=self.optSpCheckpoint,
                     smiles=self.smiles, rdkitConformers=self.rdkitConformers, rdkitConformer=self.rdkitConformer or 1,
                     top=self.eifTop, ewin=self.eifEwin, writeEif=self.eifWrite,
-                    intMethod=self.optIntMethod, tsMethod=self.optTsMethod,
+                    intMethod=self.optIntMethod, tsMethod=self.optTsMethod, noGates=self.noGates,
                     stalk=self.stalk, stalkLoop=self.stalkLoop)
             case Action.RERUN:
                 intent = ReRunIntent(**{entry.name: getattr(self, entry.name) for entry in fields(ReRunIntent)
@@ -906,7 +1038,60 @@ class IntentDraft:
             case Action.SCRAPE:
                 return ScrapeIntent(files=list(self.files), find=self.scrapeFind, last=self.scrapeLast,
                                     first=self.scrapeFirst, after=self.scrapeAfter, before=self.scrapeBefore,
-                                    until=self.scrapeUntil, case=self.scrapeCase)
+                                    until=self.scrapeUntil, case=self.scrapeCase,
+                                    nboProp=self.scrapeNboProp, atoms=self.scrapeNboAtoms,
+                                    donor=self.scrapeNboDonor, acceptor=self.scrapeNboAcceptor,
+                                    pair=self.scrapeNboPair, minVal=self.scrapeNboMin,
+                                    nboSpin=self.scrapeNboSpin, top=self.eifTop)
+            case Action.GENNBO:
+                return GenNboIntent(files=list(self.files), keywords=self.gennboKeywords,
+                                    extract=self.gennboExtract, cpus=self.cpus, memoryRatio=self.memoryRatio,
+                                    wallTime=self.wallTime, partition=self.partition, cluster=self.cluster,
+                                    stalk=self.stalk, stalkLoop=self.stalkLoop)
+            case Action.CURSE:
+                constrainLines = [
+                    line.strip() for line in (self.crestConstrain or "").replace(";", "\n").splitlines()
+                    if line.strip()
+                ]
+                return CurseIntent(
+                    files=list(self.files),
+                    smiles=self.smiles,
+                    name=self.optName,
+                    rdkitConformers=self.rdkitConformers,
+                    rdkitConformer=self.rdkitConformer or 1,
+                    method=self.optMethod,
+                    intMethod=self.optIntMethod,
+                    tsMethod=self.optTsMethod,
+                    crestMethod=self.curseCrestMethod,
+                    spMethod=self.optSpMethod,
+                    spRoute=self.optSpRoute,
+                    charge=self.optCharge,
+                    multiplicity=self.optMultiplicity,
+                    spin=self.optSpin,
+                    structureType=self.curseStructureType,
+                    constrain=constrainLines,
+                    forceConstant=self.crestForceConstant,
+                    top=self.eifTop,
+                    ewin=self.eifEwin,
+                    skipCrest=self.curseSkipCrest,
+                    dedupe=self.curseDedupe,
+                    tsHessian=self.curseTsHessian,
+                    cpus=self.cpus,
+                    memoryRatio=self.memoryRatio,
+                    wallTime=self.wallTime,
+                    partition=self.partition,
+                    cluster=self.cluster,
+                    spCpus=self.optSpCpus,
+                    spMemoryRatio=self.optSpMemory,
+                    spWallTime=self.optSpWallTime,
+                    spPartition=self.optSpPartition,
+                    spCluster=self.optSpCluster,
+                    spNbo=self.optSpNbo,
+                    spCheckpoint=self.optSpCheckpoint,
+                    noGates=self.noGates,
+                    stalk=self.stalk,
+                    stalkLoop=self.stalkLoop,
+                )
             case Action.XYZ:
                 return XyzIntent(files=list(self.files), smiles=self.smiles, name=self.optName,
                                  rdkitConformers=self.rdkitConformers, rdkitConformer=self.rdkitConformer or 1,
@@ -916,7 +1101,8 @@ class IntentDraft:
                 return NevaTouchIntent(step=self.nevaTouchStep, output=self.files[0], jobID=self.nevaTouchJob,
                                        cpus=self.cpus, memoryRatio=self.memoryRatio, reRuns=self.reRuns,
                                        firstStage=self.firstStage, wallTime=self.wallTime, partition=self.partition,
-                                       cluster=self.cluster, chain=self.chain)
+                                       cluster=self.cluster, chain=self.chain,
+                                       noGates=self.noGates, rerunCounts=self.rerunCounts)
         intentType = _INTENT_TYPES.get(self.action)
         if intentType is None:
             raise ValueError(f"Unknown action: {self.action}")

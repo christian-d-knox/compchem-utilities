@@ -40,7 +40,10 @@ _SCALAR_KEYS = {
     "structure type": "structureType",
     "type": "structureType",
     "method": "method",
+    "skip crest": "skipCrest",
 }
+_BOOL_VALUES = {"true": True, "yes": True, "1": True, "on": True,
+                "false": False, "no": False, "0": False, "off": False}
 _BLOCK_KEYS = {"coordinates": "coordinates", "coords": "coordinates", "constraints": "constraints"}
 
 
@@ -61,11 +64,12 @@ class ExtendedInputEntry:
     multiplicity:  int | None = None
     spin:          str        = ""
     smiles:        str        = ""
-    structureType: str        = "Intermediate"
-    method:        str        = ""
-    coordinates:   list[str]  = field(default_factory=list)
-    constraints:   list[str]  = field(default_factory=list)
-    lineNumber:    int        = 0
+    structureType: str         = "Intermediate"
+    method:        str         = ""
+    skipCrest:     bool | None = None
+    coordinates:   list[str]   = field(default_factory=list)
+    constraints:   list[str]   = field(default_factory=list)
+    lineNumber:    int         = 0
 
 
 def _NormalizeCoordRow(rawLine: str) -> tuple[str, str, str, str] | None:
@@ -314,6 +318,12 @@ def ParseEif(text: str, validate: bool = True) -> tuple[list[ExtendedInputEntry]
             current.smiles = valText
         elif canon == "method":
             current.method = valText
+        elif canon == "skipCrest":
+            flag = _BOOL_VALUES.get(valText.lower())
+            if flag is None:
+                problems.append(f"Line {lineNo} ({current.name}): Skip CREST must be true/false or yes/no (got {valText!r}).")
+                continue
+            current.skipCrest = flag
 
     _FlushCurrent()
     if not entries and not problems:
@@ -367,6 +377,8 @@ def FormatEif(entries: list[ExtendedInputEntry], headerComment: str = "") -> str
             lines.append(f"Structure Type: {entry.structureType}")
         if entry.method:
             lines.append(f"Method: {entry.method}")
+        if entry.skipCrest is not None:
+            lines.append(f"Skip CREST: {'true' if entry.skipCrest else 'false'}")
         if entry.coordinates:
             lines.append("Coordinates:")
             for row in entry.coordinates:
