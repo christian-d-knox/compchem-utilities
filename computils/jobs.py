@@ -327,8 +327,8 @@ def JobInputText(molecule: Molecule, checkpoint: bool = False, nbo7: bool = Fals
                 # The $NBO keylist goes after the last stage, which is the one told to read it
                 if nbo7 and number == len(stages):
                     route = NboReadRoute(route)
-                # Link 0 commands don't carry across --Link1--: every stage writes its own
-                link0 = [f"%nprocshared={cpus}", f"%mem={int(cpus * memoryRatio)}GB"]
+                # Link 0 commands don't carry across --Link1--: every stage writes its own (clamp to >= 1GB)
+                link0 = [f"%nprocshared={cpus}", f"%mem={max(1, int(cpus * memoryRatio))}GB"]
                 if stage.newChk:
                     link0.append(f"%oldchk={checkpointName}")
                     checkpointName = f"{molecule.baseName}_{number}.chk"
@@ -691,7 +691,7 @@ def runJob(molecule: Molecule, intent: JobIntent, trackedJobs: list) -> None:
         import shlex
         from .environment import StablePython
         ntsLogPath = outputPath.parent / fileCreation(molecule.baseName, NTS_LOG)
-        extractCmd = " ".join(shlex.quote(w) for w in (StablePython(), "-m", "computils", "-gennbo", "--extract", str(outputPath)))
+        extractCmd = " ".join(shlex.quote(w) for w in (StablePython(), "-m", "computils", "-gennbo", str(outputPath), "--extract"))
         nboExtract = (
             "g16_status=$?\n"
             f"# Auto-extract standalone <name>.nbo and patch <name>.47 line 2 (stripping ARCHIVE)\n"

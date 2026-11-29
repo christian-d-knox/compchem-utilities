@@ -716,9 +716,11 @@ class IntentDraft:
         for value, flag in ((self.rdkitConformers, "--rdkit-conformers"), (self.rdkitConformer, "--rdkit-conformer")):
             if value is not None and value < 1:
                 errors.append(f"{flag} must be 1 or more.")
-        if any(value is not None for value in (self.eifTop, self.eifEwin, self.eifWrite)) and self.action not in (
+        if self.eifTop is not None and self.action not in (Action.OPTIMIZE, Action.XYZ, Action.CURSE, Action.SCRAPE):
+            errors.append("--top goes with -opt, -xyz, -curse or -scrape --nbo.")
+        if any(value is not None for value in (self.eifEwin, self.eifWrite)) and self.action not in (
                 Action.OPTIMIZE, Action.XYZ, Action.CURSE):
-            errors.append("--top, --ewin and --write-eif go with -opt, -xyz or -curse.")
+            errors.append("--ewin and --write-eif go with -opt, -xyz or -curse.")
         if self.eifTop is not None and self.eifTop < 1:
             errors.append(f"--top must be 1 or more (got {self.eifTop}).")
         if self.eifEwin is not None and self.eifEwin < 0:

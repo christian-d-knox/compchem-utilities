@@ -6,6 +6,7 @@ Zero Textual imports and zero top-level dependency cycles.
 """
 import math
 import os
+import shlex
 import time
 from pathlib import Path
 
@@ -768,8 +769,10 @@ def GenNboScriptText(archivePath: Path, jobName: str, outputName: str, cpus: int
         lines.append("".join(Defaults.gennboNonVariant) if isinstance(Defaults.gennboNonVariant, list)
                      else str(Defaults.gennboNonVariant) + "\n")
     exe = (Defaults.gennboExecutable or "gennbo").strip() or "gennbo"
-    # Standalone GenNBO takes the stem (<stem>.47 -> <stem>.nbo)
-    lines.append(f"\n{exe} {archivePath.stem}\n")
+    # Unalias rm and clear any existing .nbo so gennbo wrappers never hit an interactive `rm -i` prompt on EOF
+    lines.append("\nunalias rm 2>/dev/null || true\n")
+    lines.append(f"command rm -f {shlex.quote(archivePath.stem + '.nbo')}\n")
+    lines.append(f"{exe} {shlex.quote(archivePath.stem)}\n")
     return "".join(lines)
 
 

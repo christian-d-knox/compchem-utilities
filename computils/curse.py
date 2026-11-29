@@ -458,9 +458,9 @@ def _SubmitOptBranch(entry: ExtendedInputEntry, manifestPath: Path, manifest: di
                      stepMode: str, dryRunPreview: bool = False) -> tuple[TrackedJob | None, dict, str]:
     """Compile and submit (or preview) one conformer OptimizationJob (supports Gaussian multi-stage & ModRed)."""
     from .optimize import OptimizationJob, SinglePointStep
-    from .jobs import DRY_RUN, genFile, runJob
+    from .jobs import runJob
     from .intent import RunIntent
-    from .nevatouch import ChainPath, HookCommand, WriteChain
+    from .nevatouch import ChainPath, WriteChain
 
     species = manifest["species"]
     optPlan = manifest["optPlan"]
@@ -534,7 +534,7 @@ def _SubmitOptBranch(entry: ExtendedInputEntry, manifestPath: Path, manifest: di
         return None, preview, ""
 
     folder = Path(manifestPath).parent
-    inputPath = folder / fileCreation(job.name, job.extension)
+    inputPath = (folder / fileCreation(job.name, job.extension)).resolve()
     chainTarget = str(Path(manifestPath).resolve()) if stepMode == NTS_BARRIER else str(ChainPath(inputPath).resolve())
     optIntent = RunIntent(
         files=[inputPath],
@@ -567,26 +567,23 @@ def _SubmitOptBranch(entry: ExtendedInputEntry, manifestPath: Path, manifest: di
 
     job.molecule.template = tpl
     job.molecule.extensionType = ext
-    if not genFile(job.molecule, optIntent, extraInput=job.ExtraInput()):
-        return None, preview, f"failed generating {inputPath.name}"
+    job.molecule.fullPath = inputPath
+    # job.InputText() renders JobInputText with ModRed extraInput & multi-stage checkpoints cleanly
+    inputText = job.InputText()
+    inputPath.write_text(inputText, encoding="utf-8", newline="\n")
+    agent.Written(inputPath)
+
     tracked: list[TrackedJob] = []
-    submitted = runJob(job.molecule, optIntent, tracked)
-    if submitted is None or submitted == DRY_RUN or not tracked:
-        # When DRY_RUN is active, WriteHook still ran; surface preview cleanly
+    prevCwd = Path.cwd()
+    try:
+        if folder != prevCwd:
+            os.chdir(folder)
+        runJob(job.molecule, optIntent, tracked)
+    finally:
+        if Path.cwd() != prevCwd:
+            os.chdir(prevCwd)
+    if not tracked:
         return None, preview, ""
-    if stepMode == NTS_BARRIER:
-        hookCmd = HookCommand(
-            NTS_BARRIER,
-            (folder / fileCreation(job.name, Defaults.outputExtension)).resolve(),
-            cpus=thenStep.cpus,
-            memoryRatio=thenStep.memory,
-            wallTime=optPlan.get("wallTime"),
-            partition=optPlan.get("partition"),
-            cluster=optPlan.get("cluster"),
-            chain=chainTarget,
-            noGates=bool(species.get("noGates")),
-        )
-        UpdateTracked(tracked[0].key, lambda rec: setattr(rec, "hookCommand", hookCmd))
     return tracked[0], preview, ""
 
 
@@ -623,8 +620,30 @@ def RunFanoutStep(manifestPath: Path, crestOutput: Path,
     useBarrier = bool(species.get("dedupe", True)) and len(entries) > 1
     stepMode = NTS_BARRIER if useBarrier else NTS_SP
 
+    # Pre-populate all branch slots BEFORE submitting so early finishes cannot see a partial barrier
+    branches: dict[str, dict] = {
+        entry.name: {
+            "jobName": entry.name,
+            "jobId": "",
+            "cluster": "",
+            "trackedKey": "",
+            "outputPath": str((folder / fileCreation(entry.name, Defaults.outputExtension)).resolve()),
+            "state": "pending",
+            "energyHartree": None,
+            "duplicateOf": "",
+            "deltaEKcal": None,
+            "rmsd": None,
+            "spJob": "",
+            "note": "",
+        }
+        for entry in entries
+    }
+    with _ManifestLock(path):
+        latest = ReadManifest(path) or manifest
+        latest["branches"] = branches
+        WriteManifestAtomic(path, latest)
+
     nextLabels: list[str] = []
-    branches: dict[str, dict] = {}
     for entry in entries:
         # Preserve species-level constraints when CREST output didn't echo them
         if not entry.constraints and species.get("constraints"):
@@ -633,40 +652,21 @@ def RunFanoutStep(manifestPath: Path, crestOutput: Path,
         if tracked is not None:
             label = f"{tracked.name} (ID {tracked.jobID})"
             nextLabels.append(label)
-            branches[entry.name] = {
+            updateRec = {
                 "jobName": tracked.name,
                 "jobId": tracked.jobID,
                 "cluster": tracked.cluster,
                 "trackedKey": tracked.key,
                 "outputPath": str(Path(tracked.outputPath).resolve()),
                 "state": "running",
-                "energyHartree": None,
-                "duplicateOf": "",
-                "deltaEKcal": None,
-                "rmsd": None,
-                "spJob": "",
-                "note": "",
             }
         else:
-            branches[entry.name] = {
-                "jobName": entry.name,
-                "jobId": "",
-                "cluster": "",
-                "trackedKey": "",
-                "outputPath": str((folder / fileCreation(entry.name, Defaults.outputExtension)).resolve()),
-                "state": "failed",
-                "energyHartree": None,
-                "duplicateOf": "",
-                "deltaEKcal": None,
-                "rmsd": None,
-                "spJob": "",
-                "note": err or "submission failed",
-            }
-
-    with _ManifestLock(path):
-        latest = ReadManifest(path) or manifest
-        latest["branches"] = branches
-        WriteManifestAtomic(path, latest)
+            updateRec = {"state": "failed", "note": err or "submission failed"}
+        with _ManifestLock(path):
+            latest = ReadManifest(path) or manifest
+            cur = latest.setdefault("branches", {}).setdefault(entry.name, {})
+            cur.update(updateRec)
+            WriteManifestAtomic(path, latest)
 
     if not nextLabels:
         return FAILED, [], "no conformer optimizations could be submitted"
