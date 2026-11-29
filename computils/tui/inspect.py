@@ -74,6 +74,14 @@ def FileDetails(path: Path) -> dict[str, str]:
     facts = FileFacts(path, full=False)
     if facts["kind"] == "empty":
         return details
+    if facts["kind"] == "eif":
+        count = facts.get("entries", 0)
+        suffix = "Entry" if count == 1 else "Entries"
+        problems = facts.get("problems", [])
+        details["Status"] = (f"{count} {suffix} ({len(problems)} Problem{'s' if len(problems) != 1 else ''})"
+                             if problems else f"{count} {suffix}")
+        details["Program"] = "Extended Input"
+        return details
     if facts["kind"] == "output":
         details["Status"] = facts.get("termination", "").title() or "Unknown (No Termination Line)"
     if "stages" in facts:

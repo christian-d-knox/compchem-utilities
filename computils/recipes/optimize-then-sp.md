@@ -19,6 +19,9 @@ Scheduler). Every command below runs as `ssh {host} "cd FOLDER && COMMAND"`.
 
        {cu} -opt --smiles 'CC(=O)OC1CCCC1' --name cpa --method wb97xd --then-sp --dry-run --json
 
+   Have a `.cueif` batch file or a CREST ensemble (`--top N --ewin KCAL`)? One `-opt` call builds and schedules the whole
+   batch (`{cu} -agent extended-input`).
+
 3. Show the human the input (`written[0]`: inputs are small, read it) and the scheduled single point. On their
    go-ahead, run `next[0].command` (the same call, submitting; it answers replacing the previewed input).
 

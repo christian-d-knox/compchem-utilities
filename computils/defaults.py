@@ -116,6 +116,7 @@ class Defaults:
     queueExtension = ".cmd"
     outputExtension = ".out"
     dataExtension = ".cudf"
+    extendedInputExtension = ".cueif"
     # What runs where
     methodNames = ["B3LYP","M062X","M06","M06L","B2PLYP","wB97XD","DLPNO-CCSD(T)","BLYP"]
     targetProgram = ["G16","G16","G16","G16","G16","G16","O","G16"]
@@ -205,6 +206,7 @@ class Defaults:
             "singlePointExtra", "reRunExtra", "scratchFolderExtra", "crestExtra",
             "coordExtension", "gaussianExtension", "orcaExtension",
             "cubeExtension", "queueExtension", "outputExtension", "dataExtension",
+            "extendedInputExtension",
         ],
         "notifications.toml": [
             "isNotifications",
@@ -295,6 +297,7 @@ class Defaults:
         "queueExtension": "Job queue/submission script extension.",
         "outputExtension": "Program output file extension.",
         "dataExtension": "CompUtils data file extension (<root name><extension>: a summary of what its outputs say).",
+        "extendedInputExtension": "CompUtils extended input file extension (multi-species batch container for -opt and -crest).",
         "isNotifications": "Master switch: set to true to enable Telegram notifications.",
         "botToken": "Telegram bot API token (from @BotFather). Treat as a secret.",
         "chatID": "Your personal Telegram chat ID (auto-detected during setup).",

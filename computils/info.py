@@ -12,9 +12,33 @@ from .fileops  import (MapFile, FindInMap, HasContent, ExtractFrom, ExtractXyz, 
                        ExtractStability, ExtractOutOfSteps, ExtractSpinContamination, ExtractThermochemistry,
                        ExtractSolvation, ExtractRouteEcho, InputRoutes, JobChecks, SplitRoute, ReadMolecule,
                        StageSpans, ExtractParameters, ExtractModRedInput, ExtractTSEigenvector, PROGRAMS,
-                       TERMINATION_TAIL, CREST_PROGRAM, ExtractProgram)
+                       TERMINATION_TAIL, CREST_PROGRAM, ExtractProgram, fileCreation)
 from .molecule import Molecule
 from .spin     import ClassifySpin
+
+_CONF_NAME_RE = regex.compile(r"^(.+)_conf(\d+)$")
+
+
+def _CrestConformerProvenance(path: Path) -> dict:
+    """When path is a conformer output (<base>_confN...), read CREST rank/energy/population from sibling <base>.cudf."""
+    from .datafile import RootName, _ReadSections
+    match = _CONF_NAME_RE.fullmatch(RootName(path.stem))
+    if match is None:
+        return {}
+    parentData = path.parent / fileCreation(match.group(1), Defaults.dataExtension)
+    if not HasContent(parentData):
+        return {}
+    rank = int(match.group(2))
+    for _, section in _ReadSections(parentData):
+        for row in section.get("conformerEnergies") or []:
+            if row.get("conformer") == rank:
+                out = {"crestSource": f"{section['file']} (Conformer {rank})"}
+                if "energy" in row:
+                    out["crestRelEnergy"] = row["energy"]
+                if "population" in row:
+                    out["crestPopulation"] = row["population"]
+                return out
+    return {}
 
 
 def OutputExtensions() -> tuple[str, ...]:
@@ -60,6 +84,13 @@ def FileFacts(path: Path, full: bool = True) -> dict:
     if path.suffix == Defaults.coordExtension:
         coordinates = ExtractFrom(path, ExtractXyz, empty=[])
         facts.update(kind="xyz", atoms=len(coordinates), formula=Formula(coordinates))
+        return facts
+    if path.suffix.lower() == Defaults.extendedInputExtension.lower():
+        from .eif import ReadEif
+        entries, problems = ReadEif(path, validate=False)
+        facts.update(kind="eif", entries=len(entries), names=[entry.name for entry in entries])
+        if problems:
+            facts["problems"] = problems
         return facts
     with MapFile(path) as data:
         if path.suffix in OutputExtensions() and ExtractProgram(data, path.suffix) == CREST_PROGRAM:
@@ -112,6 +143,8 @@ def FileFacts(path: Path, full: bool = True) -> dict:
             facts["cpus"], facts["memoryGB"] = ExtractResources(data, program)
         if staged and molecule.coordinateList:
             facts["coordinates"] = [" ".join(row.split()) for row in molecule.coordinateList]
+    if staged:
+        facts.update(_CrestConformerProvenance(path))
     if len(stages) == 1:
         facts.update({key: value for key, value in stages[0].items() if key != "stage"})
     elif stages:

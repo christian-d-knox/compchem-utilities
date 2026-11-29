@@ -28,9 +28,14 @@ accessed from the command line or from a full-screen terminal interface.
   `--Link1--`, e.g. ModRed → Stability → OptTS), each later stage reading the geometry and orbitals from the checkpoint.
 - **Classifies spin states.** Closed-shell singlets, broken-symmetry (open-shell) singlets and higher multiplicities are
   told apart from the previous route, `<S**2>` and stability analyses, or from your own overrides.
-- **Runs CREST conformer searches.** From a finished job's geometry, an .xyz or a SMILES: the lab's options as named
-  methods, constraints written the way ModRed lines are (`B 12 15` holds a bond at its starting length), and the
-  conformers, ensemble and energies read back from CREST's output.
+- **Runs CREST conformer searches.** From a finished job's geometry, an .xyz, a SMILES, or a `.cueif` batch: the
+  lab's options as named methods, constraints written the way ModRed lines are (`B 12 15` holds a bond at its starting
+  length), and the conformers, ensemble and energies read back from CREST's output.
+- **Extended Input Format (`.cueif`) & conformer funnels.** Multi-molecule `.cueif` files carry charge, multiplicity,
+  optional singlet spin (`css`/`oss`), SMILES or Cartesian coordinates, `Structure Type` (`Intermediate`/`TS`), method
+  overrides, and constraints for batch `-opt` and `-crest` runs (including automatic `ModRed -> TS (nofreeze)` staging
+  for constrained TS entries). `--top N` and `--ewin KCAL` filter CREST ensembles or multi-frame `.xyz` files into
+  `.cueif` (`-xyz --write-eif`) or directly into `-opt` batches, carrying CREST provenance into `<base>_confN.cudf`.
 - **Follows your jobs.** Every submitted job is tracked. The Job Stalker reports each stage as it runs (optimization
   convergence, wave-function stability, normal or error termination), and optional Telegram notifications text you
   when jobs end.
@@ -101,11 +106,11 @@ The environments also carry `openpyxl`, so an AI agent can build Excel workbooks
 | `cu --update` | Updates CompUtils from GitHub |
 | `cu --update-plugin` | Updates your lab's agent plugin (a git clone its lab profile names) on your own computer, with your GitHub sign-in |
 | `cu -attributions` | Shows the disclaimer and credits |
-| `cu -opt FILE` | Writes and submits an optimization of one molecule (an .xyz or a prior job, or `--smiles 'SMILES' --name NAME`: RDKit builds its 3D geometry), as the Optimization builder does; `--then-sp` with `--sp-method NAME` (or `--sp-route`) and `--sp-*` resources has the Neva-Touch Scheduler submit that single point when it ends |
-| `cu -crest FILE` | Writes and submits a CREST conformer search of each molecule (an .xyz, a prior job, or `--smiles 'SMILES' --name NAME`), as the Conformer Search builder does: `--method NAME` (a Conformer Search Method) or `--route 'OPTIONS'`, `--constrain 'B 12 15;B 15 21'` (bonds held at their starting lengths; also `A`, `D`, `atoms`, `elements`, `fix`), `--force-constant`. The search of 8a is 8a_CREST, whose output feeds `8a.cudf`; its conformers come back to `8a_CREST-scratch/`. `cu -re 8a_CREST.out` searches again, corrected or as it ran |
+| `cu -opt FILE` | Writes and submits optimization(s) from an .xyz, prior job, `--smiles`, `.cueif` batch (`--int-method`/`--ts-method`, auto `ModRed -> TS (nofreeze)` for constrained TSs), or `--top`/`--ewin` filtered CREST/multi-XYZ ensemble; `--then-sp` with `--sp-method NAME` (or `--sp-route`) and `--sp-*` resources has the Neva-Touch Scheduler submit each single point when it ends |
+| `cu -crest FILE` | Writes and submits CREST conformer search(es) from an .xyz, prior job, `--smiles`, or `.cueif` batch: `--method NAME` or `--route 'OPTIONS'`, `--constrain 'B 12 15;B 15 21'` (or per-entry `Constraints:` in `.cueif`), `--force-constant`. The search of 8a is 8a_CREST, feeding `8a.cudf` with conformers in `8a_CREST-scratch/`. `cu -re 8a_CREST.out` searches again |
 | `cu -si` | Writes SI_coordinates.txt from the folder's outputs, as the SI Scraper does |
-| `cu -info FILE…` | Shows what outputs and inputs say: status, energies, frequencies, convergence, an optimization's constraints and a Gaussian TS's eigenvector, stage by stage for a staged job. Each job's results are kept in its data file, `<root>.cudf` (8a.out, 8a_re.out and 8a_SP.out all feed `8a.cudf`): one section per stage of work, each the final successful attempt, also written whenever a tracked job ends |
-| `cu -xyz FILE…` | Writes each file's last geometry (an output's, or an input's own) as `NAME.xyz`; `--smiles 'SMILES' --name NAME` writes a SMILES' RDKit conformer |
+| `cu -info FILE…` | Shows what outputs, inputs, or `.cueif` batches say: status, energies, frequencies, convergence, constraints, TS eigenvector, stage by stage. Results feed `<root>.cudf` (plus sibling CREST provenance for `<base>_confN`) |
+| `cu -xyz FILE…` | Writes last geometry (`.xyz`), builds SMILES RDKit conformer, or exports `--top`/`--ewin` CREST/multi-XYZ conformers to `.cueif` (`--write-eif PATH`) |
 | `cu -methods` | Lists the Optimization and Single Point Methods in force in this folder |
 | `cu -scrape FILE… --find 'REGEX'` | Finds lines in an output by a regular expression, for a value `-info` doesn't report: one read of the file, only the matching lines (`--latest N`, `--earliest N` or `--all`; `--after`/`--before` lines around each, or a table `--until` its last line), its groups as printed |
 | `cu -cancel JOB…` | Cancels tracked jobs (IDs or names) after asking: recorded at once, notified like any ending, and the Neva-Touch Scheduler takes no step after a cancelled job. The Job Stalker's `c` does the same |
@@ -135,11 +140,11 @@ To teach your agent, run this on your computer (once; it keeps itself up to date
 your ssh name for the cluster and the path with your environment's:
 
 ```
-ssh cluster "~/miniconda3/envs/compUtils/bin/cu -agent --ssh-host cluster > ~/.computils-SKILL.md"
+ssh cluster "~/miniconda3/envs/compUtils/bin/cu -agent --ssh-host cluster --write-skill ~/.computils-SKILL.md"
 scp cluster:.computils-SKILL.md SKILL.md
 ```
 
-(`scp` copies it byte for byte: Windows PowerShell's `>` would save it as UTF-16), and put `SKILL.md` in a `computils` folder in your agent's skills folder (Antigravity: `~/.gemini/config/skills/computils/`
+(`--write-skill` writes clean UTF-8 without BOM directly to `~/.computils-SKILL.md` and `scp` copies it byte for byte), and put `SKILL.md` in a `computils` folder in your agent's skills folder (Antigravity: `~/.gemini/config/skills/computils/`
 for every workspace; Claude Code: `~/.claude/skills/computils/`).
 
 The skill also records whether CompUtils is installed on your own computer (`--local-cu PATH --local-python PATH`,

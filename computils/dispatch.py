@@ -304,18 +304,34 @@ def _DispatchCrest(intent: CrestIntent) -> list[TrackedJob]:
         if Submit(job, trackedJobs):
             agent.Result(job.Result())
         return _AfterSubmission(trackedJobs)
-    # CREST's options: a Conformer Search Method by name (cu -methods), typed in full, or asked (once for the batch)
-    if intent.route is not None:
-        label, options = CUSTOM, " ".join(intent.route.split())
-        problem = OptionsProblem(options)
-        if problem:
-            raise agent.UsageError(f"--route: {problem}.")
-    else:
-        methods = Methods()
+
+    extEif = Defaults.extendedInputExtension.lower()
+    if intent.name and any(Path(path).suffix.lower() == extEif for path in intent.files):
+        raise agent.UsageError("--name cannot be used with a .cueif batch (each entry carries its own name).")
+
+    defaultChoice: list[tuple[str, str]] = []
+    methodsCache: list[dict[str, str]] = []
+
+    def _Methods() -> dict[str, str]:
+        if not methodsCache:
+            methodsCache.append(Methods())
+        return methodsCache[0]
+
+    def _DefaultOptions() -> tuple[str, str] | None:
+        if defaultChoice:
+            return defaultChoice[0]
+        if intent.route is not None:
+            label, options = CUSTOM, " ".join(intent.route.split())
+            problem = OptionsProblem(options)
+            if problem:
+                raise agent.UsageError(f"--route: {problem}.")
+            defaultChoice.append((label, options))
+            return defaultChoice[0]
+        methods = _Methods()
         if not methods:
             agent.Fail("There are no Conformer Search Methods here (Config › Job Keylists), so give CREST's options "
                        "with --route.")
-            return []
+            return None
         if intent.method:
             label = next(name for name in methods if name.lower() == intent.method.lower())
         else:
@@ -323,15 +339,22 @@ def _DispatchCrest(intent: CrestIntent) -> list[TrackedJob]:
             chosen = AskChoice("Which conformer search (cu -methods lists each one's options)?", names,
                                key="crest-method")
             if chosen is None:
-                return []
+                return None
             label = names[chosen]
         options = methods[label]
         problem = OptionsProblem(options)
         if problem:
             agent.Fail(f"Conformer Search Method {label}: {problem} (Config › Job Keylists).")
-            return []
+            return None
+        defaultChoice.append((label, options))
+        return defaultChoice[0]
 
-    # The molecules, each with its charge and multiplicity (asked here, before anything is written)
+    # Pre-check default options for non-.cueif single/SMILES invocations (matches prior behavior cleanly)
+    hasNonEif = intent.smiles is not None or any(Path(path).suffix.lower() != extEif for path in intent.files)
+    if hasNonEif and _DefaultOptions() is None:
+        return []
+
+    # (itemLabel, molecule, knownChargeMult, speciesName, entryMethod, rawCharge, rawMult, constrainText)
     sources = []
     if intent.smiles is not None:
         from .smiles import SmilesMolecule
@@ -341,22 +364,79 @@ def _DispatchCrest(intent: CrestIntent) -> list[TrackedJob]:
         if read is None:
             agent.Skip(intent.smiles, problem)
             return []
-        sources.append((intent.smiles, read, True, intent.name))
+        sources.append((intent.smiles, read, True, intent.name, "", intent.charge, intent.multiplicity,
+                        intent.constrain or ""))
+
     for path in intent.files:
         path = Path(path)
         if not path.is_file():
             agent.Skip(str(path), "No such file")
+            continue
+        if path.suffix.lower() == extEif:
+            from .eif      import ConstraintsForCrest, ReadEif, ValidateEntries
+            from .molecule import Molecule
+            entries, fileProblems = ReadEif(path, validate=False)
+            if fileProblems or not entries:
+                agent.Skip(path.name, "; ".join(fileProblems) or "No entries found")
+                continue
+            for entry in entries:
+                entryProblems = ValidateEntries([entry])
+                if entryProblems:
+                    agent.Skip(entry.name or path.name, "; ".join(entryProblems))
+                    continue
+                if entry.coordinates:
+                    read = Molecule(path, entry.name, str(entry.charge), str(entry.multiplicity),
+                                    entry.coordinates, Defaults.coordExtension, entry.name)
+                else:
+                    from .smiles import SmilesMolecule
+                    read, build, problem = SmilesMolecule(entry.smiles, entry.name, intent.rdkitConformers,
+                                                          intent.rdkitConformer)
+                    for warning in build.warnings if build is not None else []:
+                        agent.Warn(f"{entry.name} ({entry.smiles}): {warning}")
+                    if read is None:
+                        agent.Skip(entry.name, problem)
+                        continue
+                cText = (intent.constrain if intent.constrain is not None
+                         else "\n".join(ConstraintsForCrest(entry.constraints)))
+                sources.append((
+                    entry.name,
+                    read,
+                    True,
+                    entry.name,
+                    entry.method,
+                    entry.charge if entry.charge is not None else intent.charge,
+                    entry.multiplicity if entry.multiplicity is not None else intent.multiplicity,
+                    cText,
+                ))
             continue
         read, _, prior = SourceMolecule(path)
         if not read.coordinateList:
             agent.Skip(path.name, "No coordinates found")
             continue
         _WarnFrames(path)
-        sources.append((path.name, read, prior, intent.name or RootName(path.stem)))
+        sources.append((path.name, read, prior, intent.name or RootName(path.stem), "",
+                        intent.charge, intent.multiplicity, intent.constrain or ""))
+
     jobs, taken = [], set()
-    for item, read, known, species in sources:
+    for item, read, known, species, entryMethod, rawCharge, rawMult, cText in sources:
+        if entryMethod:
+            methods = _Methods()
+            matched = next((name for name in methods if name.lower() == entryMethod.lower()), None)
+            if matched is None:
+                agent.Skip(item, f"Unknown Conformer Search Method '{entryMethod}'")
+                continue
+            label, options = matched, methods[matched]
+            problem = OptionsProblem(options)
+            if problem:
+                agent.Skip(item, f"Conformer Search Method {matched}: {problem}")
+                continue
+        else:
+            picked = _DefaultOptions()
+            if picked is None:
+                return []
+            label, options = picked
         molecule = copy.copy(read)
-        charge, multiplicity = _ChargeAndMultiplicity(intent.charge, intent.multiplicity, molecule, known)
+        charge, multiplicity = _ChargeAndMultiplicity(rawCharge, rawMult, molecule, known)
         name = JobName(species)
         # A search that has run here keeps its output: this one is its next attempt (the species' data file ranks it)
         if (Path.cwd() / fileCreation(name, Defaults.outputExtension)).exists() or name in taken:
@@ -366,7 +446,7 @@ def _DispatchCrest(intent: CrestIntent) -> list[TrackedJob]:
             console.print(f"[info]{escape(item)}: {JobName(species)} has run here, so this search is {name}, its next "
                           f"attempt.[/info]")
         taken.add(name)
-        job = CrestJob(molecule, name, charge, multiplicity, label, options, intent.constrain or "",
+        job = CrestJob(molecule, name, charge, multiplicity, label, options, cText,
                        intent.forceConstant or DEFAULT_FORCE_CONSTANT, intent.cpus or Defaults.CPU, intent.memoryRatio,
                        intent.wallTime, intent.partition, intent.cluster)
         job.Apply()
@@ -390,17 +470,241 @@ def _DispatchCrest(intent: CrestIntent) -> list[TrackedJob]:
     return _AfterSubmission(trackedJobs)
 
 
+def _OptimizeResultRecord(job, path: Path, label: str, charge: int, multiplicity: int, spin, spinText: str,
+                          then, build=None, molecule=None) -> None:
+    from .jobs import HeaderSends
+    console.print(f"[info]{escape(path.name)}: {escape(label)}, charge {charge}, multiplicity {multiplicity}, "
+                  f"{escape(spinText)}" + (f", then SP: {escape(then.name)} ({escape(then.route)})" if then else "")
+                  + "[/info]")
+    result = {"input": str(path.resolve()), "method": label, "charge": charge, "multiplicity": multiplicity,
+              "spin": "OPEN" if multiplicity > 1 else spin.name, "cpus": job.cpus,
+              "memoryPerCore": job.memory if job.memory is not None else job.DefaultMemory(), "nbo": job.NboApplies(),
+              "wallTimeHours": job.wallTime or Defaults.wallTime, "partition": job.partition or Defaults.partition}
+    if HeaderSends("cluster"):
+        result["cluster"] = job.cluster or Defaults.cluster
+    if build is not None:
+        from .smiles import SmilesResult
+        result.update(SmilesResult(build, molecule))
+    if then is not None:
+        step = then.ChainStep()
+        result["thenSP"] = {"method": then.name, "route": then.route, "cpus": then.cpus,
+                            "memoryPerCore": then.memory if then.memory is not None
+                            else then.DefaultMemory(job.molecule, job.name),
+                            "wallTimeHours": step.wallTime or Defaults.wallTime,
+                            "partition": step.partition or Defaults.partition, "nbo": step.nbo,
+                            "checkpoint": step.checkpoint}
+        if HeaderSends("cluster"):
+            result["thenSP"]["cluster"] = step.cluster or Defaults.cluster
+    agent.Result(result)
+
+
+def _ConfirmReplaceInput(path: Path, item: str, source: Path | None = None) -> bool:
+    from .prompts import AskBool
+    cameFrom = source is not None and path.resolve() == source.resolve()
+    if AskBool(f"Replace {path.name}{' (the file these coordinates came from)' if cameFrom else ''}?", "n",
+               key="replace-input"):
+        return True
+    agent.Skip(item, f"{path.name} already exists (not replaced)")
+    return False
+
+
+def _DispatchOptimizeEntries(entries, sourcePath: Path, intent: OptimizationIntent) -> list[TrackedJob]:
+    """Build and submit one OptimizationJob per ExtendedInputEntry from a .cueif or filtered conformer batch."""
+    import copy
+    from .actions  import SpinState
+    from .eif      import ConstraintsForModRed, ModRedToTsRoute, ResolveEntryMethod, ValidateEntries
+    from .jobs     import runJob
+    from .molecule import Molecule
+    from .optimize import (FROM_SOURCE_NAME, CustomMethod, MethodChoices, MethodProblems, ModRedStages,
+                           OptimizationJob)
+    from .prompts  import AskChoice
+
+    if intent.method and intent.method.lower() == FROM_SOURCE_NAME.lower():
+        raise agent.UsageError(f"--method '{FROM_SOURCE_NAME}' cannot be used with a .cueif or conformer batch.")
+
+    dummyMol = Molecule(sourcePath, sourcePath.stem, "0", "1", [], Defaults.coordExtension, sourcePath.stem)
+    methods, _ = MethodChoices(dummyMol, False)
+    problems = MethodProblems(methods)
+    structureDefaults = {"Intermediate": intent.intMethod or "", "TS": intent.tsMethod or ""}
+
+    defaultChoice: list[tuple[str, object, str, str]] = []
+
+    def _DefaultMethod() -> tuple[str, object, str, str] | None:
+        if defaultChoice:
+            return defaultChoice[0]
+        if intent.route:
+            template, extension, problem = CustomMethod(intent.route)
+            if template is None:
+                raise agent.UsageError(f"--route: {problem}.")
+            defaultChoice.append(("Custom", template, extension, intent.route))
+            return defaultChoice[0]
+        usable = {label: key for key, (label, template, _, _) in methods.items()
+                  if template is not None and key not in problems}
+        if not methods:
+            agent.Fail("There are no Optimization Methods here (Config › Job Keylists), so give the route with --route.")
+            return None
+        if intent.method:
+            wanted = intent.method.lower()
+            key = next((key for key, (label, *_) in methods.items() if label.lower() == wanted), None)
+            if key is None:
+                raise agent.UsageError(f"No Optimization Method named '{intent.method}'. Here: "
+                                       f"{', '.join(label for label, *_ in methods.values())} (cu -methods).")
+        else:
+            if not usable:
+                agent.Fail("None of the Optimization Methods here can be written: "
+                           + "; ".join(f"{methods[key][0]}: {problem}" for key, problem in problems.items()))
+                return None
+            names = list(usable)
+            chosen = AskChoice("Which method?", names, key="method")
+            if chosen is None:
+                return None
+            key = usable[names[chosen]]
+        label, template, extension, route = methods[key]
+        if template is None or key in problems:
+            agent.Fail(f"{label}: {problems.get(key)}")
+            return None
+        defaultChoice.append((label, template, extension, route))
+        return defaultChoice[0]
+
+    # Pre-resolve default method when no per-entry or structure-type method covers all entries
+    if any(not ResolveEntryMethod(entry, structureDefaults=structureDefaults) for entry in entries) and _DefaultMethod() is None:
+        return []
+
+    given = intent.spMethod or intent.spRoute
+    scheduled = (Defaults.autoNTS or bool(given)) if intent.thenSP is None else intent.thenSP
+    then = None
+    if scheduled:
+        then, stop = _ScheduledSinglePoint(
+            ThenSP(intent.spMethod, intent.spRoute, intent.spCpus, intent.spMemory, intent.spWallTime,
+                   intent.spPartition, intent.spCluster, intent.spNbo, intent.spCheckpoint),
+            intent.partition, intent.cluster, required=bool(intent.thenSP or given))
+        if stop:
+            return []
+
+    seenNames: set[str] = set()
+    writtenJobs: list[tuple[OptimizationJob, Path]] = []
+
+    for entry in entries:
+        item = entry.name or sourcePath.name
+        if entry.name in seenNames:
+            agent.Skip(item, f"Duplicate species name {entry.name!r}")
+            continue
+        entryProblems = ValidateEntries([entry])
+        if entryProblems:
+            agent.Skip(item, "; ".join(entryProblems))
+            continue
+
+        build = None
+        if entry.coordinates:
+            read = Molecule(sourcePath, entry.name, str(entry.charge), str(entry.multiplicity),
+                            entry.coordinates, Defaults.coordExtension, entry.name)
+        else:
+            from .smiles import SmilesMolecule
+            read, build, problem = SmilesMolecule(entry.smiles, entry.name, intent.rdkitConformers,
+                                                  intent.rdkitConformer)
+            for warning in build.warnings if build is not None else []:
+                agent.Warn(f"{entry.name} ({entry.smiles}): {warning}")
+            if read is None:
+                agent.Skip(item, problem)
+                continue
+
+        seenNames.add(entry.name)
+        molecule = copy.copy(read)
+        rawCharge = entry.charge if entry.charge is not None else intent.charge
+        rawMult = entry.multiplicity if entry.multiplicity is not None else intent.multiplicity
+        charge, multiplicity = _ChargeAndMultiplicity(rawCharge, rawMult, molecule, True)
+
+        chosenSpin = (entry.spin or intent.spin or "").lower()
+        spin = SpinState.OSS if chosenSpin == "oss" else SpinState.CSS
+
+        entryMethod = ResolveEntryMethod(entry, structureDefaults=structureDefaults)
+        if entryMethod:
+            wanted = entryMethod.lower()
+            key = next((key for key, (label, *_) in methods.items() if label.lower() == wanted), None)
+            if key is None:
+                agent.Skip(item, f"Unknown Optimization Method '{entryMethod}'")
+                continue
+            label, template, extension, rawRoute = methods[key]
+            if template is None or key in problems:
+                agent.Skip(item, f"{label}: {problems.get(key)}")
+                continue
+        else:
+            picked = _DefaultMethod()
+            if picked is None:
+                return []
+            label, template, extension, rawRoute = picked
+
+        if (entry.structureType == "TS" and entry.constraints and extension == Defaults.gaussianExtension
+                and not ModRedStages(template, extension) and not intent.modred):
+            modredLines = ConstraintsForModRed(entry.constraints)
+            if modredLines:
+                from .catalog import ParseRouteTemplate
+                template = ParseRouteTemplate(ModRedToTsRoute(rawRoute))
+
+        modRedStages = ModRedStages(template, extension)
+        if intent.modred:
+            for number in intent.modred:
+                if number not in modRedStages:
+                    raise agent.UsageError(
+                        f"Stage {number} of {label} doesn't take ModRed lines"
+                        + (f" (stages that do: {', '.join(map(str, modRedStages))})." if modRedStages else ".")
+                    )
+            stageInputs = dict(intent.modred)
+        elif entry.constraints and modRedStages:
+            modredLines = ConstraintsForModRed(entry.constraints)
+            stageInputs = {modRedStages[0]: "\n".join(modredLines)} if modredLines else {}
+        else:
+            stageInputs = {}
+
+        job = OptimizationJob(molecule, entry.name, charge, multiplicity, spin, template, extension,
+                              intent.cpus or Defaults.CPU, intent.memoryRatio, intent.checkpoint, stageInputs,
+                              then, nbo=intent.nbo7, wallTime=intent.wallTime, partition=intent.partition,
+                              cluster=intent.cluster)
+        job.Apply()
+        if job.nbo and not job.NboApplies():
+            agent.Warn(f"{item}: -nbo is Gaussian's ($NBO keylist): {label} runs in ORCA, so none is written.")
+        errors, warnings, fileProblem = job.Check()
+        if fileProblem:
+            errors.append(fileProblem)
+        if errors:
+            agent.Skip(item, "; ".join(errors))
+            continue
+        for warning in warnings:
+            agent.Warn(f"{item}: {warning}: {job.spProblem}" if warning == "Scheduled SP Problem" else f"{item}: {warning}")
+
+        path = job.path
+        if path.exists() and not _ConfirmReplaceInput(path, item, sourcePath):
+            continue
+
+        path.write_text(job.InputText(), encoding="utf-8", newline="\n")
+        agent.Written(path)
+        job.WriteChain(path)
+        spinText = "Open Shell" if multiplicity > 1 else spin.name
+        _OptimizeResultRecord(job, path, label, charge, multiplicity, spin, spinText, then, build, molecule)
+        writtenJobs.append((job, path))
+
+    if not writtenJobs:
+        return []
+    trackedJobs: list[TrackedJob] = []
+    for job, path in writtenJobs:
+        runJob(Molecule(path, path.stem, 0, 0, 0, path.suffix, path.stem), job.Draft(path).Finalize(), trackedJobs)
+    submitted = _AfterSubmission(trackedJobs)
+    if agent.dryRun:
+        command = [arg for arg in sys.argv[1:] if arg != "--dry-run"]
+        agent.Next(agent.CommandLine([*command, "--answer", "replace-input=y"]),
+                   "Submit it (the inputs are written now, so replacing them is answered).", show=False)
+    return submitted
+
+
 def _DispatchOptimize(intent: OptimizationIntent) -> list[TrackedJob]:
     """`cu -opt FILE`: the Optimization builder without its screen (optimize.py, which the screen uses too). Every
     question (method, charge, multiplicity, replacing an input) is asked before anything is written."""
     import copy
     from .actions  import SpinState
     from .info     import SourceMolecule
-    from .jobs     import HeaderSends
     from .optimize import FROM_SOURCE_NAME, CustomMethod, MethodChoices, MethodProblems, ModRedStages, OptimizationJob, StartingSpin
-    from .prompts  import AskBool, AskChoice
-    # The molecule: a file's (an .xyz, a prior input or output), or a SMILES' RDKit conformer (its charge and
-    # multiplicity the SMILES', named by --name)
+    from .prompts  import AskChoice
+    # The molecule: a file's (an .xyz, a prior input or output), a .cueif / conformer batch, or a SMILES' RDKit conformer
     build = None
     if intent.smiles is not None:
         from .smiles import SmilesMolecule
@@ -418,6 +722,41 @@ def _DispatchOptimize(intent: OptimizationIntent) -> list[TrackedJob]:
         if not source.is_file():
             agent.Skip(str(source), "No such file")
             return []
+        if source.suffix.lower() == Defaults.extendedInputExtension.lower():
+            if intent.name:
+                raise agent.UsageError("--name cannot be used with a .cueif batch (each entry carries its own name).")
+            if intent.top is not None or intent.ewin is not None:
+                raise agent.UsageError("--top and --ewin apply to CREST outputs or multi-frame XYZ files, not .cueif.")
+            from .eif import ReadEif
+            entries, problems = ReadEif(source, validate=False)
+            if problems or not entries:
+                agent.Fail("; ".join(problems) or f"{source.name}: no entries found.")
+                return []
+            return _DispatchOptimizeEntries(entries, source, intent)
+        if intent.top is not None or intent.ewin is not None or intent.writeEif is not None:
+            from .crest    import IsCrestOutput
+            from .eif      import FromCrest, FromMultiXyz, WriteEif
+            from .fileops  import fileCreation
+            if IsCrestOutput(source):
+                entries, problems = FromCrest(
+                    source, top=intent.top, ewin=intent.ewin, baseName=intent.name,
+                    charge=intent.charge, multiplicity=intent.multiplicity,
+                )
+            else:
+                entries, problems = FromMultiXyz(
+                    source, charge=intent.charge, multiplicity=intent.multiplicity,
+                    top=intent.top, ewin=intent.ewin, baseName=intent.name,
+                )
+            if problems or not entries:
+                agent.Fail("; ".join(problems) or f"{source.name}: no conformers matched.")
+                return []
+            base = intent.name or (source.stem[:-len(Defaults.crestExtra)]
+                                   if Defaults.crestExtra and source.stem.endswith(Defaults.crestExtra) else source.stem)
+            eifPath = (Path(intent.writeEif) if intent.writeEif
+                       else Path.cwd() / fileCreation(f"{base}_conformers", Defaults.extendedInputExtension))
+            writtenEif = WriteEif(entries, eifPath, headerComment=f"Extracted from {source.name}")
+            agent.Written(writtenEif)
+            return _DispatchOptimizeEntries(entries, writtenEif, intent)
         read, reason, prior = SourceMolecule(source)
         if not read.coordinateList:
             agent.Skip(source.name, "No coordinates found")
@@ -506,41 +845,15 @@ def _DispatchOptimize(intent: OptimizationIntent) -> list[TrackedJob]:
         agent.Warn(f"{warning}: {job.spProblem}" if warning == "Scheduled SP Problem" else warning)
 
     path = job.path
-    if path.exists():
-        cameFrom = source is not None and path.resolve() == source.resolve()
-        if not AskBool(f"Replace {path.name}{' (the file these coordinates came from)' if cameFrom else ''}?", "n",
-                       key="replace-input"):
-            agent.Skip(item, f"{path.name} already exists (not replaced)")
-            return []
+    if path.exists() and not _ConfirmReplaceInput(path, item, source):
+        return []
 
     with open(path, "w") as jobInput:
         jobInput.write(job.InputText())
     agent.Written(path)
     job.WriteChain(path)
     spinText = "Open Shell" if multiplicity > 1 else spin.name + (f" ({spinReason})" if spinReason and not intent.spin else "")
-    console.print(f"[info]{escape(path.name)}: {escape(label)}, charge {charge}, multiplicity {multiplicity}, "
-                  f"{escape(spinText)}" + (f", then SP: {escape(then.name)} ({escape(then.route)})" if then else "")
-                  + "[/info]")
-    result = {"input": str(path.resolve()), "method": label, "charge": charge, "multiplicity": multiplicity,
-              "spin": "OPEN" if multiplicity > 1 else spin.name, "cpus": job.cpus,
-              "memoryPerCore": job.memory if job.memory is not None else job.DefaultMemory(), "nbo": job.NboApplies(),
-              "wallTimeHours": job.wallTime or Defaults.wallTime, "partition": job.partition or Defaults.partition}
-    if HeaderSends("cluster"):
-        result["cluster"] = job.cluster or Defaults.cluster
-    if build is not None:
-        from .smiles import SmilesResult
-        result.update(SmilesResult(build, molecule))
-    if then is not None:
-        step = then.ChainStep()
-        result["thenSP"] = {"method": then.name, "route": then.route, "cpus": then.cpus,
-                            "memoryPerCore": then.memory if then.memory is not None
-                            else then.DefaultMemory(job.molecule, job.name),
-                            "wallTimeHours": step.wallTime or Defaults.wallTime,
-                            "partition": step.partition or Defaults.partition, "nbo": step.nbo,
-                            "checkpoint": step.checkpoint}
-        if HeaderSends("cluster"):
-            result["thenSP"]["cluster"] = step.cluster or Defaults.cluster
-    agent.Result(result)
+    _OptimizeResultRecord(job, path, label, charge, multiplicity, spin, spinText, then, build, molecule)
     draft = job.Draft(path)
     draft.stalk, draft.stalkLoop = intent.stalk, intent.stalkLoop
     submitted = _DispatchRun(draft.Finalize())
@@ -693,8 +1006,31 @@ def _WaivedCommand(waiver: str) -> str:
 def _DispatchXyz(intent: XyzIntent) -> None:
     """`cu -xyz`: each file's last geometry (an output's last, an input's own; Gaussian or ORCA), read from one map as
     every workflow reads it (ReadMolecule) and written as NAME.xyz (WriteXyz, as -sp writes its own). With --smiles:
-    its RDKit conformer as NAME.xyz, asked before replacing a file (a typed name can hit a hand-made one)."""
+    its RDKit conformer as NAME.xyz, asked before replacing a file (a typed name can hit a hand-made one). With
+    --write-eif: extract CREST or multi-XYZ conformers into a .cueif batch file."""
     from .fileops import HasContent, MapFile, ReadMolecule, WriteXyz, fileCreation, grabPaths
+    if intent.writeEif is not None:
+        from .crest import IsCrestOutput
+        from .eif   import FromCrest, FromMultiXyz, WriteEif
+        source = Path(intent.files[0])
+        if IsCrestOutput(source):
+            entries, problems = FromCrest(
+                source, top=intent.top, ewin=intent.ewin, baseName=intent.name,
+                charge=intent.charge, multiplicity=intent.multiplicity,
+            )
+        else:
+            entries, problems = FromMultiXyz(
+                source, charge=intent.charge, multiplicity=intent.multiplicity,
+                top=intent.top, ewin=intent.ewin, baseName=intent.name,
+            )
+        if problems or not entries:
+            agent.Fail("; ".join(problems) or f"{source.name}: no conformers found.")
+            return
+        dest = WriteEif(entries, Path(intent.writeEif), headerComment=f"Extracted from {source.name}")
+        agent.Written(dest)
+        agent.Result({"eif": str(dest), "entries": len(entries), "names": [entry.name for entry in entries]})
+        console.print(f"[good]{escape(source.name)}: wrote {len(entries)} entries to {escape(str(dest))}[/good]")
+        return
     if intent.smiles is not None:
         from .prompts import AskBool
         from .smiles  import SmilesMolecule, SmilesResult

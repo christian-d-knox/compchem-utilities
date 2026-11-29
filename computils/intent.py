@@ -292,6 +292,11 @@ class OptimizationIntent(Intent):
     spCluster:    Optional[str]   = None
     spNbo:        bool            = False
     spCheckpoint: bool            = False
+    top:          Optional[int]   = None
+    ewin:         Optional[float] = None
+    writeEif:     Optional[str]   = None
+    intMethod:    Optional[str]   = None
+    tsMethod:     Optional[str]   = None
     stalk:        bool            = False
     stalkLoop:    bool            = False
 
@@ -323,14 +328,20 @@ class AgentIntent(Intent):
 class XyzIntent(Intent):
     """`cu -xyz FILE...` — each file's last geometry (fileops.ReadMolecule) written as NAME.xyz (fileops.WriteXyz).
     With smiles (and name, no files): that SMILES' RDKit conformer (smiles.py; rdkitConformer: by energy, 1 the
-    lowest; rdkitConformers None: qol.toml's) as name.xyz. replace: the person already chose to replace an existing
+    lowest; rdkitConformers None: qol.toml's) as name.xyz. With writeEif: extract CREST/multi-XYZ conformers into a
+    .cueif batch file instead. replace: the person already chose to replace an existing
     name.xyz (the TUI's pop-up shows it), so replace-xyz isn't asked."""
     files:           list[Path]
-    smiles:          Optional[str] = None
-    name:            Optional[str] = None
-    rdkitConformers: Optional[int] = None
-    rdkitConformer:  int           = 1
-    replace:         bool          = False
+    smiles:          Optional[str]   = None
+    name:            Optional[str]   = None
+    rdkitConformers: Optional[int]   = None
+    rdkitConformer:  int             = 1
+    top:             Optional[int]   = None
+    ewin:            Optional[float] = None
+    writeEif:        Optional[str]   = None
+    charge:          Optional[int]   = None
+    multiplicity:    Optional[int]   = None
+    replace:         bool            = False
 
 
 @dataclass
@@ -579,6 +590,11 @@ class IntentDraft:
     optSpCluster:    Optional[str]   = None
     optSpNbo:        bool            = False
     optSpCheckpoint: bool            = False
+    eifTop:          Optional[int]   = None
+    eifEwin:         Optional[float] = None
+    eifWrite:        Optional[str]   = None
+    optIntMethod:    Optional[str]   = None
+    optTsMethod:     Optional[str]   = None
 
     # This validates the fields for an Action() wants from its Intent()
     def Validate(self) -> list[str]:
@@ -602,11 +618,25 @@ class IntentDraft:
                 errors.append("--smiles needs --name: a SMILES names no file (e.g. --name 'ethanol').")
         elif self.rdkitConformers is not None or self.rdkitConformer is not None:
             errors.append("--rdkit-conformers and --rdkit-conformer go with --smiles.")
-        if self.action == Action.XYZ and self.optName is not None and self.smiles is None:
-            errors.append("--name goes with -opt, or -xyz --smiles.")
+        if self.action == Action.XYZ and self.optName is not None and self.smiles is None and not self.eifWrite:
+            errors.append("--name goes with -opt, -xyz --smiles, or -xyz --write-eif.")
         for value, flag in ((self.rdkitConformers, "--rdkit-conformers"), (self.rdkitConformer, "--rdkit-conformer")):
             if value is not None and value < 1:
                 errors.append(f"{flag} must be 1 or more.")
+        if any(value is not None for value in (self.eifTop, self.eifEwin, self.eifWrite)) and self.action not in (
+                Action.OPTIMIZE, Action.XYZ):
+            errors.append("--top, --ewin and --write-eif go with -opt or -xyz.")
+        if self.eifTop is not None and self.eifTop < 1:
+            errors.append(f"--top must be 1 or more (got {self.eifTop}).")
+        if self.eifEwin is not None and self.eifEwin < 0:
+            errors.append(f"--ewin must be 0 or more (got {self.eifEwin}).")
+        if self.eifWrite is not None:
+            if not self.eifWrite.strip():
+                errors.append("--write-eif requires a non-empty file path.")
+            elif self.smiles is not None:
+                errors.append("--write-eif cannot be used with --smiles.")
+        if self.action == Action.XYZ and self.eifWrite is not None and len(self.files) != 1:
+            errors.append("-xyz --write-eif takes one CREST output or multi-frame XYZ file.")
 
         if self.action == Action.CUBE:
             if not self.cubeOptions:
@@ -718,6 +748,8 @@ class IntentDraft:
                 errors.append("-opt takes one file, or --smiles (one molecule per call: run it once per molecule).")
             if self.optMethod and self.optRoute:
                 errors.append("-opt takes --method or --route, not both.")
+            if (self.optIntMethod or self.optTsMethod) and self.optRoute:
+                errors.append("-opt takes --int-method/--ts-method or --route, not both.")
             if self.optSpin is not None and self.optSpin not in ("css", "oss"):
                 errors.append(f"--spin takes css or oss (got '{self.optSpin}').")
             if self.optMultiplicity is not None and self.optMultiplicity < 1:
@@ -738,6 +770,8 @@ class IntentDraft:
         if self.route is not None and self.action not in (Action.SINGLE_POINT, Action.RERUN):
             errors.append("--route goes with -opt (its method), -sp (instead of Single Point Methods') or -re (a "
                           "corrected route).")
+        if (self.optIntMethod is not None or self.optTsMethod is not None) and self.action != Action.OPTIMIZE:
+            errors.append("--int-method and --ts-method go with -opt.")
 
         if self.action == Action.SI_SCRAPER and self.siFree not in ("qh", "g"):
             errors.append(f"--free takes qh or g (got '{self.siFree}').")
@@ -847,6 +881,8 @@ class IntentDraft:
                     spRoute=self.optSpRoute, spWallTime=self.optSpWallTime, spPartition=self.optSpPartition,
                     spCluster=self.optSpCluster, spNbo=self.optSpNbo, spCheckpoint=self.optSpCheckpoint,
                     smiles=self.smiles, rdkitConformers=self.rdkitConformers, rdkitConformer=self.rdkitConformer or 1,
+                    top=self.eifTop, ewin=self.eifEwin, writeEif=self.eifWrite,
+                    intMethod=self.optIntMethod, tsMethod=self.optTsMethod,
                     stalk=self.stalk, stalkLoop=self.stalkLoop)
             case Action.RERUN:
                 intent = ReRunIntent(**{entry.name: getattr(self, entry.name) for entry in fields(ReRunIntent)
@@ -873,7 +909,9 @@ class IntentDraft:
                                     until=self.scrapeUntil, case=self.scrapeCase)
             case Action.XYZ:
                 return XyzIntent(files=list(self.files), smiles=self.smiles, name=self.optName,
-                                 rdkitConformers=self.rdkitConformers, rdkitConformer=self.rdkitConformer or 1)
+                                 rdkitConformers=self.rdkitConformers, rdkitConformer=self.rdkitConformer or 1,
+                                 top=self.eifTop, ewin=self.eifEwin, writeEif=self.eifWrite,
+                                 charge=self.optCharge, multiplicity=self.optMultiplicity)
             case Action.NEVA_TOUCH:
                 return NevaTouchIntent(step=self.nevaTouchStep, output=self.files[0], jobID=self.nevaTouchJob,
                                        cpus=self.cpus, memoryRatio=self.memoryRatio, reRuns=self.reRuns,

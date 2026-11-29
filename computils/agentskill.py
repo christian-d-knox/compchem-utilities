@@ -70,7 +70,7 @@ COMMANDS = [
                  "-info '*.out' --json", "One record per file (info.FileFacts): a one-stage output's results in the "
                  "record, a staged one's in `stages` (an input's `stages` only lists what each runs), and dataFile; "
                  "next: cu -re / cu -sp suggestions.",
-                 summary="Parse outputs/inputs: status, charge/mult, spin, route, energy, freq, convergence, constraints, tsEigenvector."),
+                 summary="Parse outputs/inputs/.cueif: status, charge/mult, spin, route, energy, freq, convergence, constraints, tsEigenvector."),
     AgentCommand("scrape", ("scrape", "find", "latest", "earliest", "all", "after", "before", "until", "case"),
                  Action.SCRAPE,
                  "Lines of a file matching a regular expression, for a value -info doesn't report (an output read once, "
@@ -89,15 +89,17 @@ COMMANDS = [
                  "-cancel 8a --json", "results[0]: {cancelled: [names]}; a job already ended, or one scancel refused, "
                  "is skipped with why.", ("confirm-cancel",), ("screen-stalker",),
                  summary="Cancel tracked jobs (IDs/names) via cu so tracker and NTS stay in sync (never scancel)."),
-    AgentCommand("xyz", ("xyz", "smiles", "rdkit_conformers", "rdkit_conformer"), Action.XYZ,
+    AgentCommand("xyz", ("xyz", "smiles", "rdkit_conformers", "rdkit_conformer", "top", "ewin", "write_eif"), Action.XYZ,
                  "Write each file's last geometry (an output's; an input's own; Gaussian or ORCA) as NAME.xyz here, "
                  "e.g. for figures or another program. Or a SMILES' 3D geometry: -xyz --smiles 'SMILES' --name NAME "
-                 "(RDKit conformers, the lowest energy unless --rdkit-conformer RANK; the comment line names it).",
+                 "(RDKit conformers, the lowest energy unless --rdkit-conformer RANK; the comment line names it). Or "
+                 "extract conformers from a CREST output or multi-frame XYZ into a .cueif batch: -xyz 8a_CREST.out "
+                 "--top N --ewin KCAL --write-eif batch.cueif.",
                  "-xyz --smiles 'CC(=O)OC1CCCC1' --name cpa --json",
-                 "written: the .xyz files; with --smiles, results[0]: atoms, charge, multiplicity, rdkitConformer "
-                 "and each RDKit conformer's rank and deltaE (kcal/mol).",
+                 "written: the .xyz or .cueif files; with --smiles, results[0]: atoms, charge, multiplicity, "
+                 "rdkitConformer and each RDKit conformer's rank and deltaE (kcal/mol).",
                  ("replace-xyz",), (f"action-{Action.XYZ.value}",),
-                 summary="Extract final geometry as NAME.xyz from outputs/inputs, or build 3D conformers from --smiles."),
+                 summary="Extract final XYZ, build 3D SMILES conformer, or export CREST/multi-XYZ batch to .cueif."),
     AgentCommand("methods", ("methods",), Action.METHODS,
                  "The Optimization, Benchmark and Conformer Search Methods in force here (project, else global): pick "
                  "-opt's and -crest's --method from these. They differ per project: list them in each folder.",
@@ -106,25 +108,29 @@ COMMANDS = [
                  summary="List active Optimization, Benchmark (SP), and Conformer Search methods (project, else global)."),
     AgentCommand("opt", ("optimize", "method", "route", "charge", "mult", "spin", "name", "cpus", "memory", "modred",
                          "then_sp", "sp_cpus", "sp_memory", "sp_method", "sp_route", "sp_wall_time", "sp_partition",
-                         "sp_cluster", "sp_nbo", "sp_checkpoint", "smiles", "rdkit_conformers", "rdkit_conformer"),
+                         "sp_cluster", "sp_nbo", "sp_checkpoint", "smiles", "rdkit_conformers", "rdkit_conformer",
+                         "top", "ewin", "write_eif", "int_method", "ts_method"),
                  Action.OPTIMIZE,
-                 "Write and submit an optimization of ONE molecule (an .xyz, a prior input/output, or --smiles 'SMILES' "
-                 "--name NAME in place of the file: RDKit builds its 3D geometry, the lowest-energy RDKit conformer "
-                 "unless --rdkit-conformer RANK, its charge and multiplicity from the SMILES unless given), as the "
-                 "TUI's Optimization builder does; --then-sp has the Neva-Touch Scheduler submit its single point when it "
-                 "ends (and re-run a stage that ran out of optimizer steps). The SP: --sp-method NAME (a Benchmark "
-                 "Methods entry, cu -methods; default the first) or --sp-route, and its own --sp-* resources; its "
-                 "partition and cluster follow the optimization's unless given. The chain is written to NAME.chain.json.",
+                 "Write and submit optimizations: a single molecule (an .xyz, prior input/output, or --smiles 'SMILES' "
+                 "--name NAME), a .cueif batch file (--int-method/--ts-method map Intermediate/TS entries; TS entries "
+                 "with Constraints auto-chain ModRed -> TS with nofreeze), or a filtered CREST/multi-XYZ conformer "
+                 "batch (--top N / --ewin KCAL, saving .cueif via --write-eif or <base>_conformers.cueif). --then-sp "
+                 "has the "
+                 "Neva-Touch Scheduler submit each optimization's single point when it ends (and re-run a stage that "
+                 "ran out of optimizer steps). The SP: --sp-method NAME (a Benchmark Methods entry, cu -methods; "
+                 "default the first) or --sp-route, and its own --sp-* resources; its partition and cluster follow "
+                 "the optimization's unless given. Each chain is written to NAME.chain.json.",
                  "-opt 8a.xyz --method wb97xd --charge 0 --mult 1 --then-sp --dry-run --json",
-                 "The input written, its method, charge, multiplicity, spin, resources and scheduled SP (with "
-                 "--smiles: rdkitConformer and each RDKit conformer's rank and deltaE); submitted[].",
+                 "The input(s) written, method, charge, multiplicity, spin, resources and scheduled SP (with "
+                 "--smiles: rdkitConformer and each RDKit conformer's rank and deltaE); submitted[], written[].",
                  ("method", "charge", "mult", "replace-input"), ("builder-opt",),
-                 summary="Build/submit optimization of one molecule (file or --smiles); --then-sp queues SP via NTS."),
+                 summary="Build/submit optimization (file, --smiles, .cueif batch, or --top/--ewin CREST ensemble); --then-sp queues SP."),
     AgentCommand("crest", ("crest", "method", "route", "charge", "mult", "name", "cpus", "memory", "constrain",
                            "force_constant", "smiles", "rdkit_conformers", "rdkit_conformer"),
                  Action.CREST,
                  "Write and submit a CREST conformer search of each molecule (an .xyz, a prior input/output's last "
-                 "geometry, or --smiles 'SMILES' --name NAME), as the TUI's Conformer Search builder does: CompUtils' "
+                 "geometry, a .cueif batch, or --smiles 'SMILES' --name NAME), as the TUI's Conformer Search builder "
+                 "does: CompUtils' "
                  "own crest, tracked like any job. --method NAME is a Conformer Search Method (cu -methods: CREST's "
                  "options, e.g. --gfn2 --alpb toluene --ewin 8 --rthr 0.5), --route 'OPTIONS' CREST's options typed in "
                  "full; CompUtils writes --T (the CPUs), --chrg, --uhf (multiplicity - 1) and --cinp itself. "
@@ -138,7 +144,7 @@ COMMANDS = [
                  "command, the constraints file's lines (each held value), resources, output and results folder; "
                  "written[], submitted[].",
                  ("crest-method", "charge", "mult"), ("builder-crest",),
-                 summary="Build/submit tracked CREST conformer search (file or --smiles) with --method/--route and --constrain."),
+                 summary="Build/submit tracked CREST conformer search (file, --smiles, or .cueif batch) with --method/--route and --constrain."),
     AgentCommand("sp", ("singlePoint",), Action.SINGLE_POINT,
                  "Write and submit each output's single point (Single Point Methods' first entry; -ovr N picks "
                  "another, --route gives a route of your own; --cpus N and --memory GB set its resources).",
@@ -446,7 +452,8 @@ def SkillText(host: str = HOST_PLACEHOLDER, digest: str | None = None, commit: s
         "is inspected/edited with `-config` (preview `--dry-run` unless your instructions give more autonomy).",
         "- Fresh install setup: the first `cu ... --json` triggers first-run setup (auto-defaults on a personal "
         "computer; exit 3 questions on the cluster). See `-agent setup`.",
-        "- One molecule per `-opt` call; loop over molecules yourself.",
+        "- One molecule per `-opt` call, OR pass a `.cueif` batch or CREST `--top`/`--ewin` ensemble; loop over "
+        "unrelated single files yourself.",
         "",
         "## Commands",
         "",

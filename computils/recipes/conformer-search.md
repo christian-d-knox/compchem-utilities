@@ -31,7 +31,12 @@
        {cu} -info TS1_CREST.out --json
 
    The conformers are in TS1_CREST-scratch/: crest_conformers.xyz (lowest first) and crest_best.xyz (the
-   lowest). Which of them become DFT jobs, and how, is the human's call: CompUtils has no command for that yet.
+   lowest). Once the human picks `--top N`, `--ewin KCAL`, and the DFT method, export a reviewable `.cueif` batch or
+   preview DFT optimizations directly (`{cu} -agent extended-input` covers mixed Intermediate/TS batches, auto
+   `ModRed -> TS` with `nofreeze`, and CREST provenance in `TS1_confN.cudf`):
+
+       {cu} -xyz TS1_CREST.out --top 10 --ewin 5.0 --write-eif TS1_confs.cueif --json
+       {cu} -opt TS1_CREST.out --top 10 --ewin 5.0 --method b3lyp --then-sp --dry-run --json
 
 6. A search to correct (other options, other constraints) is re-run, so it stays the species' search: the same
    starting geometry, as its next attempt (TS1_CREST_re), with what it ran with unless corrected:

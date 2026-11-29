@@ -64,12 +64,12 @@ def BuildParser() -> argparse.ArgumentParser:
                              help="Show the license, disclaimer and credits: every program, library, method and service CompUtils relies on, with licenses and citations.")
     actionGroup.add_argument('-opt', '--optimize', nargs='*', metavar="FILE",
                              help="Write and submit an optimization of one molecule (an .xyz, a prior input or "
-                                  "output, or --smiles in place of FILE), as the TUI's Optimization builder does. See "
-                                  "'optimization' below.")
+                                  "output, or --smiles in place of FILE), or a .cueif / filtered CREST conformer batch "
+                                  "(--top/--ewin). See 'optimization' below.")
     actionGroup.add_argument('-crest', '--crest', nargs='*', metavar="FILE",
                              help="Write and submit a CREST conformer search of each molecule (an .xyz, a prior input "
-                                  "or output, or --smiles in place of FILE), as the TUI's Conformer Search builder "
-                                  "does. See 'conformer search' below.")
+                                  "or output, a .cueif batch, or --smiles in place of FILE), as the TUI's Conformer "
+                                  "Search builder does. See 'conformer search' below.")
     actionGroup.add_argument('-si', '--si', action='store_true',
                              help="Write SI_coordinates.txt from this folder's outputs, as the TUI's SI Scraper does. "
                                   "See 'si scraper' below.")
@@ -186,6 +186,20 @@ def BuildParser() -> argparse.ArgumentParser:
                              help="How many RDKit conformers to build (default: qol.toml's rdkitConformers).")
     smilesGroup.add_argument('--rdkit-conformer', type=int, default=None, metavar="RANK",
                              help="Which RDKit conformer to use, by energy (default: 1, the lowest).")
+    eifGroup = parser.add_argument_group("extended input & conformer batches (-opt, -crest, -xyz)")
+    eifGroup.add_argument('--top', type=int, default=None, metavar="N",
+                          help="Keep at most the first N conformers when reading a CREST output or multi-frame XYZ.")
+    eifGroup.add_argument('--ewin', type=float, default=None, metavar="KCAL",
+                          help="Keep only conformers within KCAL kcal/mol of the lowest conformer.")
+    eifGroup.add_argument('--write-eif', default=None, metavar="PATH",
+                          help="Write extracted conformer entries to a .cueif file (UTF-8 without BOM; with -xyz, "
+                               "writes .cueif without submitting jobs).")
+    eifGroup.add_argument('--int-method', default=None, metavar="NAME",
+                          help="With -opt on a .cueif batch: Optimization Method for Intermediate entries (overridden "
+                               "by an entry's own Method).")
+    eifGroup.add_argument('--ts-method', default=None, metavar="NAME",
+                          help="With -opt on a .cueif batch: Optimization Method for TS entries (overridden by an "
+                               "entry's own Method).")
     # -gv's settings (the GoodVibes Builder's rows): any of them, or a run nobody can answer, skips the wizard
     gvGroup = parser.add_argument_group("goodvibes (-gv; without these the wizard asks, unless nobody can answer)")
     gvGroup.add_argument('--qh', action=argparse.BooleanOptionalAction, default=None,
@@ -404,6 +418,8 @@ def ParseCLI(argv: list[str]) -> Intent:
     draft.smiles, draft.rdkitConformers, draft.rdkitConformer = args.smiles, args.rdkit_conformers, args.rdkit_conformer
     if args.xyz is not None:
         draft.optName = args.name
+        if args.write_eif is not None:
+            draft.optCharge, draft.optMultiplicity = args.charge, args.mult
     # -crest's settings: -opt's flags where they mean the same, its own constraints. A CREST output's re-run takes the
     # constraints too
     if args.crest is not None:
@@ -442,12 +458,26 @@ def ParseCLI(argv: list[str]) -> Intent:
     elif args.rerun is not None and args.method is not None:
         # -re's corrected route, by Optimization Method
         draft.reRunMethod = args.method
+    allowCharge = args.xyz is not None and args.write_eif is not None
     if args.optimize is None and args.crest is None and (any(value is not None for value in (
-            args.method if args.rerun is None else None, args.charge, args.mult, args.spin,
+            args.method if args.rerun is None else None,
+            args.charge if not allowCharge else None,
+            args.mult if not allowCharge else None,
+            args.spin,
             args.name if args.xyz is None else None)) or args.modred):
         if not args.neva_touch:
             raise agent.UsageError("--charge, --mult, --name go with -opt or -crest; --spin and --modred with -opt; "
                                    "--method with -opt, -crest or -re.")
+    if any(value is not None for value in (args.top, args.ewin, args.write_eif)) and draft.action not in (
+            Action.OPTIMIZE, Action.XYZ):
+        raise agent.UsageError("--top, --ewin and --write-eif go with -opt or -xyz.")
+    if (args.int_method is not None or args.ts_method is not None) and draft.action != Action.OPTIMIZE:
+        raise agent.UsageError("--int-method and --ts-method go with -opt.")
+    draft.eifTop = args.top
+    draft.eifEwin = args.ewin
+    draft.eifWrite = args.write_eif.strip() if args.write_eif is not None else None
+    draft.optIntMethod = args.int_method
+    draft.optTsMethod = args.ts_method
     # -sp's route of your own (a Neva-Touch Scheduler chain step's too)
     if args.route is not None and args.optimize is None and args.crest is None:
         from .catalog import UnknownSelectors
