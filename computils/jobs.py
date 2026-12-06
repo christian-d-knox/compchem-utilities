@@ -5,8 +5,9 @@ from .console  import console
 from .defaults import Defaults
 from .catalog  import RenderRoute, RouteTemplate, ROUTE_LEAK_PATTERN
 from .elements import MoleculeElements, NormalizeElement
-from .fileops  import (fileCreation, HasContent, ExtractResources, MapFile, StageCount, BASIS_PATTERN, InputRoutes,
-                       JobChecks, ExtractOrcaInput, StageProblem, InputStageTexts, GAUSSIAN_INPUT_ROUTE)
+from .fileops  import (fileCreation, HasContent, ExtractResources, ExtractResourceDetails, MapFile, StageCount,
+                       BASIS_PATTERN, InputRoutes, JobChecks, ExtractOrcaInput, StageProblem, InputStageTexts,
+                       GAUSSIAN_INPUT_ROUTE)
 from .keylists import BasisEntry, Keylist, MIXED_BASIS, MixedBasis, OPTIMIZATION, ORCA_BLOCKS, Where
 from .molecule import Molecule
 from .intent import JobIntent
@@ -281,6 +282,43 @@ def PlannedKinds(data, program: str) -> list[str]:
 # previously stored in molecule (fileops.Retarget).
 # Returns False if this job can't be generated (e.g. an element with no Mixed Basis entry), so the caller skips only
 # this job.
+_ORCA_STAB_KW_RE = regex.compile(r"(?i)(?:^|(?<=\s))stability(?=\s|$)")
+_ORCA_SCF_BLOCK_RE = regex.compile(r"(?is)(%scf\b)(.*?)(\bend\b)")
+_ORCA_STAB_DIRECTIVE_RE = regex.compile(r"(?im)^[ \t]*stab(?:perform|restartuhfifunstable)\b[^\n]*\n?")
+
+
+def StripOrcaStability(route: str, blocks: list[str]) -> tuple[str, list[str], bool]:
+    """Remove `Stability` and %scf STABPerform directives (used to prevent degenerate atomic loops on 1-atom ORCA jobs)."""
+    changed = False
+    newRoute = " ".join(_ORCA_STAB_KW_RE.sub("", route or "").split())
+    if newRoute != " ".join((route or "").split()):
+        changed = True
+    newBlocks: list[str] = []
+    for block in blocks or []:
+        cleaned = _ORCA_STAB_DIRECTIVE_RE.sub("", block)
+        if cleaned != block:
+            changed = True
+        match = _ORCA_SCF_BLOCK_RE.fullmatch(cleaned.strip())
+        if match and not match.group(2).strip():
+            changed = True
+            continue
+        if cleaned.strip():
+            newBlocks.append(cleaned)
+    return newRoute, newBlocks, changed
+
+
+def EffectiveOrcaCpus(requestedCpus: int | None, nAtoms: int, explicit: bool = False) -> tuple[int, str]:
+    """Cap non-explicit ORCA CPUs on tiny molecules (1 atom -> 1 CPU; 2-3 atoms -> <=2 CPUs) to avoid MPI abort."""
+    base = Defaults.CPU if requestedCpus is None else int(requestedCpus)
+    if explicit or nAtoms <= 0:
+        return base, ""
+    if nAtoms == 1 and base > 1:
+        return 1, f"monoatomic ORCA job capped to 1 CPU (from {base}) to avoid MPI rank abort"
+    if 2 <= nAtoms <= 3 and base > 2:
+        return 2, f"small {nAtoms}-atom ORCA job capped to 2 CPUs (from {base}) to avoid MPI rank abort"
+    return base, ""
+
+
 def genFile(molecule: Molecule, intent: JobIntent) -> bool:
     # Checked BEFORE opening the input, so a failure never leaves a half-written file: every stage's route card,
     # rendered for this molecule's spin state (base + matching [spin groups] + U/RO reference, then the chaining)
@@ -288,7 +326,10 @@ def genFile(molecule: Molecule, intent: JobIntent) -> bool:
     if problem:
         agent.Skip(molecule.baseName, problem)
         return False
-    text = JobInputText(molecule, intent.checkpoint, intent.nbo7, intent.cpus, intent.memoryRatio)
+    explicitFlag = getattr(intent, "explicitCpus", None)
+    explicitCpus = explicitFlag if explicitFlag is not None else (getattr(intent, "cpus", None) is not None)
+    text = JobInputText(molecule, intent.checkpoint, intent.nbo7, intent.cpus, intent.memoryRatio,
+                        explicitCpus=explicitCpus, announce=True)
     with open(molecule.fullPath, 'w') as jobInput:
         jobInput.write(text)
     agent.Written(molecule.fullPath)
@@ -296,7 +337,7 @@ def genFile(molecule: Molecule, intent: JobIntent) -> bool:
 
 # The memory per core a job gets unless told otherwise (GB): DLPNO in ORCA needs more
 def DefaultMemoryRatio(route: str, extensionType: str) -> float:
-    if extensionType == Defaults.orcaExtension and "DLPNO" in route:
+    if extensionType == Defaults.orcaExtension and "DLPNO" in route.upper():
         return Defaults.highMemoryRatio
     return Defaults.memoryRatio
 
@@ -305,10 +346,17 @@ def DefaultMemoryRatio(route: str, extensionType: str) -> float:
 # block is left out (JobFileProblem is what reports it). extraInput: one optional text per stage, written after that
 # stage's molecule section (e.g. ModRed lines). oldChk: a checkpoint stage 1 starts from (%OldChk; for the scheduler)
 def JobInputText(molecule: Molecule, checkpoint: bool = False, nbo7: bool = False, cpus: int | None = None,
-                 memoryRatio: float | None = None, extraInput: list[str] | None = None, oldChk: str = "") -> str:
+                 memoryRatio: float | None = None, extraInput: list[str] | None = None, oldChk: str = "",
+                 explicitCpus: bool = False, announce: bool = False) -> str:
     route, blockTags = RenderRoute(molecule.template, molecule)
     elements = MoleculeElements(molecule.coordinateList)
-    cpus = Defaults.CPU if cpus is None else cpus
+    nAtoms = len(molecule.coordinateList or [])
+    if molecule.extensionType == Defaults.orcaExtension:
+        cpus, capReason = EffectiveOrcaCpus(cpus, nAtoms, explicit=explicitCpus and cpus is not None)
+        if announce and capReason:
+            console.print(f"[info]{molecule.baseName}: {capReason}.[/info]")
+    else:
+        cpus = Defaults.CPU if cpus is None else cpus
     memoryRatio = DefaultMemoryRatio(route, molecule.extensionType) if memoryRatio is None else memoryRatio
     match molecule.extensionType:
         case Defaults.gaussianExtension:
@@ -392,6 +440,10 @@ def JobInputText(molecule: Molecule, checkpoint: bool = False, nbo7: bool = Fals
                                   if tag == SMD_TAG or tag in availableBlocks]
             # Then the template's own literal blocks (an ORCA re-run carries the blocks its job ran with)
             selectedBlocks += molecule.template.blocks
+            if nAtoms == 1:
+                route, selectedBlocks, stripped = StripOrcaStability(route, selectedBlocks)
+                if announce and stripped:
+                    console.print(f"[info]{molecule.baseName}: skipped ORCA Stability for monoatomic species (1 atom).[/info]")
             # Writes the standard ORCA formatted opening: the job's CPU and RAM (%maxcore is MB per core)
             text = f"%pal nprocs {cpus}\nend\n%maxcore {int(memoryRatio * 1000)}"
             # If the methodLine from benchmarking.txt is garbage, the calculation will fail. Not my fault.
@@ -471,8 +523,24 @@ def RestartInputText(inputPath: Path, program: str, stage: int, molecule: Molecu
         text = stages[0]
         if routeTransform is not None:
             text = _ORCA_ROUTE_LINE_RE.sub(lambda m: f"{m.group(1)}{routeTransform(m.group(2).strip())}", text, count=1)
+        nAtoms = len(molecule.coordinateList or [])
+        if nAtoms == 1:
+            routeM = _ORCA_ROUTE_LINE_RE.search(text)
+            if routeM:
+                cleanedR, cleanedB, stripped = StripOrcaStability(routeM.group(2).strip(), [text])
+                if stripped:
+                    text = _ORCA_STAB_DIRECTIVE_RE.sub("", text)
+                    text = _ORCA_ROUTE_LINE_RE.sub(lambda m: f"{m.group(1)}{cleanedR}", text, count=1)
+                    console.print(f"[info]{newName}: skipped ORCA Stability for monoatomic species (1 atom).[/info]")
         if cpus is not None:
             text = _ORCA_PAL_RE.sub(f"%pal nprocs {cpus} end", text, count=1)
+        elif 1 <= nAtoms <= 3:
+            palM = regex.search(r"(?im)%pal\s+nprocs\s+(\d+)\s+end", text)
+            if palM:
+                effCpus, capReason = EffectiveOrcaCpus(int(palM.group(1)), nAtoms, explicit=False)
+                if capReason:
+                    text = _ORCA_PAL_RE.sub(f"%pal nprocs {effCpus} end", text, count=1)
+                    console.print(f"[info]{newName}: {capReason}.[/info]")
         if memoryRatio is not None:
             maxcore = max(500, int(round(memoryRatio * 1000)))
             text = _ORCA_MAXCORE_RE.sub(f"%maxcore {maxcore}", text, count=1)
@@ -655,7 +723,9 @@ def runJob(molecule: Molecule, intent: JobIntent, trackedJobs: list) -> None:
     # Extract CPU and RAM from the input file via mmap regex, and the --Link1-- stages it runs, each with what it runs
     # (for the stalker's planned stages)
     with MapFile(molecule.fullPath) as data:
-        cpus, jobRam = ExtractResources(data, molecule.extensionType, Path(molecule.fullPath).name)
+        cpus, internalRamGB, jobRam, isDlpno = ExtractResourceDetails(
+            data, molecule.extensionType, Path(molecule.fullPath).name
+        )
         stageCount = StageCount(data, molecule.extensionType)
         planned = PlannedKinds(data, molecule.extensionType)
         inputText = ExtractOrcaInput(data) if molecule.extensionType == Defaults.orcaExtension else ""
@@ -664,8 +734,18 @@ def runJob(molecule: Molecule, intent: JobIntent, trackedJobs: list) -> None:
         hasNboInput = False
         if molecule.extensionType == Defaults.gaussianExtension:
             hasNboInput = intent.nbo7 or any("nbo" in r.lower() for r in InputRoutes(data, molecule.extensionType))
-    if molecule.extensionType == Defaults.orcaExtension and intent.memoryRatio is not None and intent.reRuns:
-        jobRam = max(jobRam, math.ceil(1.2 * cpus * intent.memoryRatio) + Defaults.memoryBuffer)
+    slurmMemOverride = getattr(intent, "slurmMem", None)
+    if slurmMemOverride is not None:
+        jobRam = int(slurmMemOverride)
+        if jobRam < math.ceil(internalRamGB):
+            agent.Warn(f"{molecule.baseName}: --slurm-mem {jobRam}GB is below input memory {internalRamGB:.1f}GB and may OOM.")
+    elif molecule.extensionType == Defaults.gaussianExtension and (jobRam - internalRamGB) > 16:
+        agent.Warn(f"{molecule.baseName}: SLURM --mem={jobRam}GB exceeds Gaussian %mem={internalRamGB:.0f}GB by "
+                   f"{jobRam - internalRamGB:.0f}GB (check memoryBuffer={Defaults.memoryBuffer} in config).")
+    elif molecule.extensionType == Defaults.orcaExtension and internalRamGB >= 16 and jobRam > 1.5 * internalRamGB:
+        agent.Warn(f"{molecule.baseName}: SLURM --mem={jobRam}GB is >1.5x ORCA %maxcore total ({internalRamGB:.1f}GB) "
+                   f"(check memoryBuffer={Defaults.memoryBuffer} in config).")
+    console.print(f"[info]{molecule.baseName}: {cpus} CPUs, internal {internalRamGB:.1f} GB -> SLURM --mem={jobRam}GB[/info]")
 
     # The Neva-Touch Scheduler's hook: the step this job takes once it ends, with the next job's resources. A batch's
     # next job (thenSteps, e.g. -re --then-sp) is written into each job's own chain file, for a job that optimizes: a
@@ -734,10 +814,14 @@ def runJob(molecule: Molecule, intent: JobIntent, trackedJobs: list) -> None:
         console.print(f"[error]Skipping {molecule.baseName}.[/error]")
         return
     if submitted == DRY_RUN:
+        agent.Result({"file": Path(molecule.fullPath).name, "script": queueName.name,
+                      "cpus": cpus, "internalMemGB": round(internalRamGB, 2),
+                      "slurmMemGB": jobRam, "dlpno": isDlpno})
         return
     jobID, cluster = submitted
     console.print(f"[good]Submitted job {molecule.baseName} to {program} (ID {jobID})[/good]")
-    agent.Submitted(molecule.baseName, jobID, cluster, str(outputPath), nevaTouch)
+    agent.Submitted(molecule.baseName, jobID, cluster, str(outputPath), nevaTouch,
+                    cpus=cpus, internalMemGB=round(internalRamGB, 2), slurmMemGB=jobRam)
     tracked = TrackedJob(jobID, cluster, molecule.baseName, str(outputPath),
                          jobLocation(intent.partition, intent.cluster), molecule.extensionType,
                          time.time(), [Stage(planned=planned[index] if index < len(planned) else "")

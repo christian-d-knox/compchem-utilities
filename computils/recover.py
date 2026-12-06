@@ -117,13 +117,15 @@ def EscalateGaussianMemory(cpus: int, currentRatio: float) -> tuple[int, float] 
 
 def EscalateOrcaMemory(cpus: int, currentRatio: float, memPerIJPairMB: float | None = None,
                        memAvailableMB: float | None = None,
-                       currentWallTime: str | None = None) -> tuple[int, float, str | None] | None:
+                       currentWallTime: str | None = None,
+                       isDlpno: bool = True) -> tuple[int, float, str | None] | None:
     """Compute (newCpus, newMemoryRatio, newWallTime) after ORCA MemPerIJPair or SLURM OOM within node limits.
 
-    Enforces ORCA's +20% Slurm memory overhead (`ceil(1.2 * cpus * ratio) <= ntsMaxNodeMemoryGB`), scaling down
+    Enforces ORCA DLPNO +20% Slurm memory overhead (`SlurmMemoryGB <= ntsMaxNodeMemoryGB`), scaling down
     power-of-2 CPU counts (`>= ntsMinCpus`) and stepping up walltime if cores decrease. Returns None when even
     `ntsMinCpus` cannot fit within `ntsMaxNodeMemoryGB`.
     """
+    from .fileops import SlurmMemoryGB
     if cpus < 1 or currentRatio <= 0:
         return None
     currentMB = currentRatio * 1000.0
@@ -138,10 +140,10 @@ def EscalateOrcaMemory(cpus: int, currentRatio: float, memPerIJPairMB: float | N
     maxNodeGB = int(Defaults.ntsMaxNodeMemoryGB)
 
     newCpus = cpus
-    while newCpus >= minCpus * 2 and math.ceil(1.2 * newCpus * newRatio) > maxNodeGB:
+    while newCpus >= minCpus * 2 and SlurmMemoryGB(newCpus * newRatio, Defaults.orcaExtension, isDlpno=isDlpno) > maxNodeGB:
         newCpus //= 2
 
-    if math.ceil(1.2 * newCpus * newRatio) > maxNodeGB:
+    if SlurmMemoryGB(newCpus * newRatio, Defaults.orcaExtension, isDlpno=isDlpno) > maxNodeGB:
         return None
 
     newWallTime = currentWallTime

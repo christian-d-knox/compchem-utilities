@@ -214,18 +214,28 @@ COMMANDS = [
                  summary="Snapshot tracked jobs, background --wait (--wait-mode chain|all|any), or --dismiss ended jobs."),
     AgentCommand("gv", ("goodvibes", "qh", "cutoff", "entropy", "temperature", "concentration", "scale", "spc",
                         "gv_allow", "gv_keys"), Action.GOODVIBES,
-                 "Run GoodVibes on structures (their _SP files found by name) and convert to Excel. Without flags and "
-                 "with nobody to answer, it runs with the GoodVibes Builder's defaults (qh-H, Grimme qh-S, 298.15 K, "
-                 "1 atm, scale 1.0, the detected SP suffix). A consistency check runs first: mismatched methods, "
-                 "solvation, dispersion or SP geometries stop it (exit 7); waiving them (--gv-allow, as next gives it) "
-                 "is the human's call, e.g. for a benchmark set.",
+                 "Run GoodVibes on structures (their _SP files found by name) and convert to Excel. If un-promoted "
+                 "`_re` files exist for target species, stops and asks to run `cu -tidy` first so `_re` winners share "
+                 "clean `<name>`/`<name>_SP` stems. Without flags and with nobody to answer, it runs with the GoodVibes "
+                 "Builder's defaults (qh-H, Grimme qh-S, 298.15 K, 1 atm, scale 1.0, the detected SP suffix). A "
+                 "consistency check runs first: mismatched methods, solvation, dispersion or SP geometries stop it "
+                 "(exit 7); waiving them (--gv-allow, as next gives it) is the human's call, e.g. for a benchmark set.",
                  "-gv 8a.out 8b.out --spc SP --json",
                  "The table as GoodVibes wrote it: rows by structure (E_SPC, H_SPC, qh-H_SPC, G(T)_SPC, qh-G(T)_SPC...), "
                  "with its temperature and concentration.",
                  ("gv-qh", "gv-use-cutoff", "gv-cutoff", "gv-use-temperature", "gv-temperature", "gv-use-concentration",
                   "gv-concentration", "gv-use-scale", "gv-scale", "gv-use-spc", "gv-custom-spc", "gv-spc", "gv-use-extra",
                   "gv-extra"), (f"action-{Action.GOODVIBES.value}",),
-                 summary="Run GoodVibes (consistent method/solvation/geometry check first) and export GoodVibes.xlsx."),
+                 summary="Run GoodVibes (after `cu -tidy` if `_re` files exist; audited) and export GoodVibes.xlsx."),
+    AgentCommand("tidy", ("tidy", "fail_dir"), Action.TIDY,
+                 "Promote converged `_re#` winners (e.g. `8a_re2.out`, `8a_re2_SP_re3.out`) to clean canonical stems "
+                 "(`8a.out`, `8a_SP.out`), archive superseded/failed attempts + companion files into `--fail-dir` "
+                 "(default `fails/`) as `<canonical>_fail#.*`, and update `<root>.cudf` `From:` filenames and `Failures` "
+                 "stage counts atomically. Safely skips active/live species; preview with `--dry-run`. Run before "
+                 "`-gv` whenever `_re` outputs are present.",
+                 "-tidy --json",
+                 "One record per tidied group: canonical, promotedFrom, promotedTo, archived[], failuresAdded.",
+                 summary="Promote winning `_re#` files to `<name>`/`<name>_SP`, archive `_fail#` to fails/, update `.cudf`."),
     AgentCommand("si", ("si", "opt_label", "sp_label", "phase", "free", "output", "species"), Action.SI_SCRAPER,
                  "Write SI_coordinates.txt (energies and coordinates for a paper's SI) from this folder, as the TUI's SI "
                  "Scraper does. Stops (exit 6) when qh-G needs a GoodVibes run first: run report.next, then again.",
@@ -299,7 +309,7 @@ COMMANDS = [
 
 # Flags any command takes, and hidden ones (argparse.SUPPRESS: never listed, never checked)
 SHARED_FLAGS = {"help": "", "json": "", "answer": "", "dry_run": "", "checkpoint": "", "nbo7": "", "override": "",
-                "wall_time": "", "partition": "", "cluster": ""}
+                "wall_time": "", "partition": "", "cluster": "", "slurm_mem": ""}
 # TUI items with no command: why a person does them (global config editing still lives in `cu -tui`)
 HUMAN_ONLY_TUI = {}
 
@@ -462,11 +472,13 @@ def SkillText(host: str = HOST_PLACEHOLDER, digest: str | None = None, commit: s
         "- Read outputs with `-info` (never cat, grep or copy a .out: they're huge), and values it omits with "
         "`-scrape` (bounded: a match and the lines you ask for). Inputs are small to read.",
         "- Species data hub (`<root>.cudf`): each species' outputs feed `<root>.cudf` (small fixed layout, safe to "
-        "`cat`; holds geometry and full frequencies). Fix bad outputs via `-re` (replaces the old section once it "
-        "succeeds), never a new name. Full layout: `-agent cudf`.",
-        "- Waiting for jobs: never poll `-st` or sleep in a loop. Run `next`'s `-st --wait JOB... --json` as a "
-        "background command and end your turn (default `--wait-mode chain`, `all` for a batch, `any` per job; see "
-        "`wait-for-jobs`). `-st --json` is one snapshot anytime.",
+        "`cat`; holds geometry and full frequencies). Fix bad outputs via `-re`, then clean finished chains with "
+        "`-tidy` (promotes `_re#` winners, archives `_fail#` into `fails/`, records `Failures` in `.cudf`). Full "
+        "layout: `-agent cudf`.",
+        "- Waiting for jobs: never poll `-st` or sleep in a loop. Run `next`'s `-st --wait JOB... --json` inside "
+        "a lightweight `job-watcher` subagent (background `run_command` + end turn) so main chat stays free; update "
+        "the watcher via `send_message` when jobs/modes change (default `--wait-mode chain`, `all` for a batch, `any` "
+        "per job; see `wait-for-jobs`). `-st --json` is one snapshot anytime.",
         "- Config boundaries: global config (~/bin/*.toml, global keylists.cusf, clusters, lab profiles) is "
         "human-only in `cu -tui`. Project config (.computils/: project.toml, project keylists.cusf, spinstates.txt) "
         "is inspected/edited with `-config` (preview `--dry-run` unless your instructions give more autonomy).",
@@ -698,7 +710,7 @@ One JSON object on stdout, at the end of every run. Empty fields are left out.
 - `computils`: {commit, skill}: the installed version, and the skill digest (regenerate the skill when either changes).
 - `command`, `exit`, `status`: what ran and how it ended (0 done, 1 crashed, 2 usage, 3 question, 4 partial,
   5 nothing, 6 stopped, 7 human).
-- `submitted`: [{name, jobId, cluster, output, nevaTouch}]: jobs sent to the queue (tracked).
+- `submitted`: [{name, jobId, cluster, output, nevaTouch, cpus, internalMemGB, slurmMemGB}]: jobs sent to the queue (tracked).
 - `written`: absolute paths of the files written (inputs, job scripts, SI files...).
 - `skipped`: [{item, reason}]: what wasn't done, and why.
 - `results`: the command's own records (see its topic).
@@ -770,8 +782,9 @@ Every cluster command runs as one ssh call. These rules hold from PowerShell (5.
 
 ## Waiting for Jobs (Long Commands)
 
-Run `{cu} -st --wait JOB... [--wait-mode chain|all|any] --json` as a background command (your harness wakes you on exit)
-and end your turn (for `--wait-mode` behavior see `{cu} -agent wait-for-jobs`):
+Run `{cu} -st --wait JOB... [--wait-mode chain|all|any] --json` as a background command inside a lightweight
+`job-watcher` subagent (leaving the main conversation responsive for chatting; for `--wait-mode` and `send_message`
+updates see `{cu} -agent wait-for-jobs`):
 
     ssh -n -o ServerAliveInterval=60 {host} "{cu} -st --wait 24769828 24769829 --json"
 

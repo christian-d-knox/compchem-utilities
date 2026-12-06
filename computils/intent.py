@@ -63,6 +63,8 @@ class JobIntent(Intent):
     nextMemoryRatio: Optional[float] = None
     cpus:            Optional[int]   = None
     memoryRatio:     Optional[float] = None
+    slurmMem:        Optional[int]   = None
+    explicitCpus:    Optional[bool]  = None
     reRuns:          int             = 0
     firstStage:      int             = 1
     noGates:         bool            = False
@@ -72,8 +74,6 @@ class JobIntent(Intent):
     cluster:         Optional[str]   = None
     chain:           Optional[str]   = None
     thenSteps:       list            = field(default_factory=list)
-    noGates:         bool            = False
-    rerunCounts:     str             = ""
 
 
 @dataclass
@@ -280,6 +280,7 @@ class OptimizationIntent(Intent):
     name:         Optional[str]   = None
     cpus:         Optional[int]   = None
     memoryRatio:  Optional[float] = None
+    slurmMem:     Optional[int]   = None
     checkpoint:   bool            = False
     nbo7:         bool            = False
     wallTime:     Optional[str]   = None     # the job's SLURM settings (None: the config's)
@@ -374,6 +375,7 @@ class CrestIntent(Intent):
     forceConstant:   Optional[float] = None
     cpus:            Optional[int]   = None
     memoryRatio:     Optional[float] = None
+    slurmMem:        Optional[int]   = None
     wallTime:        Optional[str]   = None
     partition:       Optional[str]   = None
     cluster:         Optional[str]   = None
@@ -423,6 +425,7 @@ class GenNboIntent(Intent):
     extract:     bool            = False
     cpus:        Optional[int]   = None
     memoryRatio: Optional[float] = None
+    slurmMem:    Optional[int]   = None
     wallTime:    Optional[str]   = None
     partition:   Optional[str]   = None
     cluster:     Optional[str]   = None
@@ -457,6 +460,7 @@ class CurseIntent(Intent):
     tsHessian:       Optional[str]   = None
     cpus:            Optional[int]   = None
     memoryRatio:     Optional[float] = None
+    slurmMem:        Optional[int]   = None
     wallTime:        Optional[str]   = None
     partition:       Optional[str]   = None
     cluster:         Optional[str]   = None
@@ -476,6 +480,13 @@ class CurseIntent(Intent):
 class MethodsIntent(Intent):
     """`cu -methods` — the Optimization and Single Point Methods in force here (project, else global), read-only."""
     pass
+
+
+@dataclass
+class TidyIntent(Intent):
+    """`cu -tidy [FILE ...]` — promote winning `_re#` outputs to canonical stems and archive failed attempts."""
+    files:   list[Path] = field(default_factory=list)
+    failDir: str        = ""
 
 
 @dataclass
@@ -500,6 +511,7 @@ _INTENT_TYPES = {
     Action.GOODVIBES: GoodVibesIntent, Action.FIRST_TIME_SETUP: FirstTimeSetupIntent,
     Action.INIT_PROJECT: InitProjectIntent, Action.PROFILE: ProfileIntent, Action.ATTRIBUTIONS: AttributionsIntent,
     Action.INFO: InfoIntent, Action.METHODS: MethodsIntent, Action.XYZ: XyzIntent, Action.CONFIG: ConfigIntent,
+    Action.TIDY: TidyIntent,
 }
 # SI_SCRAPER finalizes in Finalize (its fields are named si* on the draft)
 
@@ -535,6 +547,8 @@ class IntentDraft:
     nextMemoryRatio: Optional[float] = None
     cpus:            Optional[int]   = None
     memoryRatio:     Optional[float] = None
+    slurmMem:        Optional[int]   = None
+    explicitCpus:    Optional[bool]  = None
     nevaTouchStep:   str             = ""
     thenSteps:       list            = field(default_factory=list)
     nevaTouchJob:    str             = ""
@@ -689,6 +703,9 @@ class IntentDraft:
     curseTsHessian:     Optional[str]  = None
     curseStructureType: Optional[str]  = None
 
+    # TIDY (promote winning _re# outputs and archive failed attempts)
+    failDir:            str            = ""
+
     # This validates the fields for an Action() wants from its Intent()
     def Validate(self) -> list[str]:
         """Return human-readable errors. Empty list means valid."""
@@ -696,8 +713,9 @@ class IntentDraft:
         if self.action is None:
             return ["No action selected."]
 
-        # -opt says it itself (a file, or --smiles)
-        if self.action in FILE_ACTIONS and not self.files and self.smiles is None and self.action != Action.OPTIMIZE:
+        # -opt and -tidy default cleanly with no explicit files (-opt takes --smiles; -tidy scans CWD)
+        if self.action in FILE_ACTIONS and not self.files and self.smiles is None and self.action not in (
+                Action.OPTIMIZE, Action.TIDY):
             errors.append("No matching files for the given pattern.")
 
         if self.smiles is not None:
@@ -831,6 +849,13 @@ class IntentDraft:
                      Action.CREST, Action.GENNBO, Action.CURSE)
         if (self.cpus is not None or self.memoryRatio is not None) and self.action not in generates:
             errors.append("--cpus and --memory go with -sp, -b, -re, -opt, -crest, -gennbo or -curse.")
+        if self.slurmMem is not None:
+            if self.action not in (*JOB_ACTIONS, Action.OPTIMIZE, Action.NEVA_TOUCH):
+                errors.append("--slurm-mem goes with a job command (-r, -sp, -b, -re, -opt, -crest, -gennbo or -curse).")
+            elif self.slurmMem < 1:
+                errors.append(f"--slurm-mem must be 1 GB or more (got {self.slurmMem}).")
+        if self.failDir and self.action != Action.TIDY:
+            errors.append("--fail-dir goes with -tidy.")
         if self.action in (Action.SINGLE_POINT, Action.BENCHMARK, Action.RERUN, Action.CREST, Action.CURSE):
             if self.cpus is not None and self.cpus < 1:
                 errors.append("--cpus must be 1 or more.")
@@ -1009,7 +1034,7 @@ class IntentDraft:
                 return OptimizationIntent(
                     file=self.files[0] if self.files else None, method=self.optMethod, route=self.optRoute, charge=self.optCharge,
                     multiplicity=self.optMultiplicity, spin=self.optSpin, name=self.optName, cpus=self.cpus,
-                    memoryRatio=self.memoryRatio, checkpoint=self.checkpoint, nbo7=self.nbo7, wallTime=self.wallTime,
+                    memoryRatio=self.memoryRatio, slurmMem=self.slurmMem, checkpoint=self.checkpoint, nbo7=self.nbo7, wallTime=self.wallTime,
                     partition=self.partition, cluster=self.cluster, modred=dict(self.optModRed),
                     thenSP=self.optThenSP, spCpus=self.optSpCpus, spMemory=self.optSpMemory, spMethod=self.optSpMethod,
                     spRoute=self.optSpRoute, spWallTime=self.optSpWallTime, spPartition=self.optSpPartition,
@@ -1033,8 +1058,8 @@ class IntentDraft:
                     rdkitConformer=self.rdkitConformer or 1, method=self.optMethod, route=self.optRoute,
                     charge=self.optCharge, multiplicity=self.optMultiplicity, name=self.optName,
                     constrain=self.crestConstrain, forceConstant=self.crestForceConstant, cpus=self.cpus,
-                    memoryRatio=self.memoryRatio, wallTime=self.wallTime, partition=self.partition,
-                    cluster=self.cluster, stalk=self.stalk, stalkLoop=self.stalkLoop)
+                    memoryRatio=self.memoryRatio, slurmMem=self.slurmMem, wallTime=self.wallTime,
+                    partition=self.partition, cluster=self.cluster, stalk=self.stalk, stalkLoop=self.stalkLoop)
             case Action.CANCEL:
                 return CancelIntent(jobs=list(self.cancelJobs))
             case Action.SCRAPE:
@@ -1048,8 +1073,8 @@ class IntentDraft:
             case Action.GENNBO:
                 return GenNboIntent(files=list(self.files), keywords=self.gennboKeywords,
                                     extract=self.gennboExtract, cpus=self.cpus, memoryRatio=self.memoryRatio,
-                                    wallTime=self.wallTime, partition=self.partition, cluster=self.cluster,
-                                    stalk=self.stalk, stalkLoop=self.stalkLoop)
+                                    slurmMem=self.slurmMem, wallTime=self.wallTime, partition=self.partition,
+                                    cluster=self.cluster, stalk=self.stalk, stalkLoop=self.stalkLoop)
             case Action.CURSE:
                 constrainLines = [
                     line.strip() for line in (self.crestConstrain or "").replace(";", "\n").splitlines()
@@ -1080,6 +1105,7 @@ class IntentDraft:
                     tsHessian=self.curseTsHessian,
                     cpus=self.cpus,
                     memoryRatio=self.memoryRatio,
+                    slurmMem=self.slurmMem,
                     wallTime=self.wallTime,
                     partition=self.partition,
                     cluster=self.cluster,

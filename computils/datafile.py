@@ -85,6 +85,7 @@ FIELDS = (
     Field("convergence",          "Convergence",      "convergence", "stage"),
     Field("stability",            "Stable",           "bool",        "stage"),
     Field("outOfSteps",           "Out of Steps",     "bool",        "stage"),
+    Field("failures",             "Failures",         "int",         "stage"),
     Field("s2",                   "<S**2>",           "float",       "stage"),
     Field("imaginaryFrequencies", "Imaginary",        "numbers",     "stage",    "cm-1"),
     Field("lowestFrequency",      "Lowest Frequency", "float",       "stage",    "cm-1"),
@@ -205,7 +206,9 @@ def SectionTitle(stage: dict) -> str:
     kind = (f"{OPTIMIZATION} ({optimization})" if optimization
             else next((KIND_TITLES[kind] for kind in ("Conformer Search", "IRC", "Stability", "Freq") if kind in kinds),
                       KIND_TITLES["SP"]))
-    level = f"{stage['method']}/{stage['basis']}" if stage.get("basis") else stage.get("method", "")
+    method = stage.get("method", "")
+    basis = stage.get("basis", "")
+    level = f"{method}/{basis}" if (method and basis) else (method or basis)
     return " ".join(part for part in (f"{kind}:", level, stage.get("solvation", "")) if part).rstrip(":")
 
 
@@ -373,8 +376,13 @@ def Record(path: Path, facts: dict) -> Path | None:
         return None
     dataPath = DataPath(path)
     with FileLock(dataPath.with_name(dataPath.name + ".lock")):
-        sections = [section for section in _ReadSections(dataPath) if section[1]["file"] != path.name]
+        existing = _ReadSections(dataPath)
+        priorFailuresBySlot = {_Slot(t): int(s["failures"]) for t, s in existing if s.get("failures")}
+        sections = [section for section in existing if section[1]["file"] != path.name]
         for title, section in _Sections(path, facts):
+            priorFailures = priorFailuresBySlot.get(_Slot(title))
+            if priorFailures and "failures" not in section:
+                section["failures"] = priorFailures
             held = next((index for index, (other, _) in enumerate(sections) if _Slot(other) == _Slot(title)), None)
             if held is None:
                 sections.append((title, section))
@@ -385,6 +393,40 @@ def Record(path: Path, facts: dict) -> Path | None:
         temporary.write_text(_Render(RootName(path.stem), sections), encoding="utf-8", newline="\n")
         os.replace(temporary, dataPath)
     return dataPath
+
+
+def PromoteDataFile(dataPath: Path, renames: dict[str, str], failureAdds: dict[str, int]) -> bool:
+    """Atomically update `From:` filenames, stamps, and cumulative `Failures` counts in `<root>.cudf` after `-tidy`."""
+    dataPath = Path(dataPath)
+    if not HasContent(dataPath):
+        return False
+    root = dataPath.stem
+    changed = False
+    with FileLock(dataPath.with_name(dataPath.name + ".lock")):
+        sections = _ReadSections(dataPath)
+        if not sections:
+            return False
+        updated: list[tuple[str, dict]] = []
+        for title, section in sections:
+            oldFile = section.get("file", "")
+            newFile = renames.get(oldFile, oldFile)
+            addFails = failureAdds.get(newFile, 0)
+            if newFile != oldFile:
+                section["file"] = newFile
+                targetOut = dataPath.parent / newFile
+                if targetOut.is_file():
+                    section["_stamp"] = _Stamp(targetOut)
+                changed = True
+            if addFails > 0:
+                section["failures"] = int(section.get("failures") or 0) + int(addFails)
+                changed = True
+            updated.append((title, section))
+        if not changed:
+            return False
+        temporary = dataPath.with_name(dataPath.name + ".tmp")
+        temporary.write_text(_Render(root, updated), encoding="utf-8", newline="\n")
+        os.replace(temporary, dataPath)
+    return True
 
 
 # ─── Reading ───────────────────────────────────────────────────────────

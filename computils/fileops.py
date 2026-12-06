@@ -1,4 +1,4 @@
-import functools, os, regex, subprocess, time
+import functools, math, os, regex, subprocess, time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from mmap import mmap, ACCESS_READ
@@ -485,17 +485,32 @@ def _StripRouteMarker(routeLine: str) -> str:
     return regex.sub(r"^(?:#[pPnNtT](?=\s|$)|#|!)\s*", "", routeLine.strip()).strip()
 
 
+_FALLBACK_METHOD_RE = regex.compile(
+    r"(?i)^(?:RO|U|R)?(?:DLPNO-)?(?:CCSD(?:\(T[01]?\))?|MP2|RI-MP2|B3LYP|M06(?:2X|L)?|wB97X-?(?:D3?(?:BJ)?|V)|B2PLYP|BLYP|PBE0?|TPSSh?|r2SCAN-?3c|B97-?3c)$"
+)
+_FALLBACK_HF_RE = regex.compile(r"(?i)^(?:RO|U|R)?HF$")
+
+
 def IdentifyMethod(routeLine: str) -> str:
-    """Find the method name in a route card by matching against Catalog.methodList.
+    """Find the method name in a route card by matching against Catalog.methodList (with fallback for newer methods).
 
     Returns the method name if found, or empty string if no match.
     """
-    for token in routeLine.split():
+    tokens = routeLine.split()
+    for token in tokens:
         # Only the method half of Gaussian's 'method/basis' can match; compared without parentheses (MethodKey)
         # Exact name first, then with a Gaussian reference prefix removed (UB3LYP, ROB3LYP, RB3LYP -> B3LYP)
         found = SplitReference(MethodKey(token))
         if found:
             return Catalog.methodKeys[found[1]]
+    for token in tokens:
+        methodPart = token.partition("/")[0]
+        if _FALLBACK_METHOD_RE.fullmatch(methodPart):
+            return methodPart
+    for token in tokens:
+        methodPart = token.partition("/")[0]
+        if _FALLBACK_HF_RE.fullmatch(methodPart):
+            return methodPart
     return ""
 
 # Common basis-set name stems. Only needed for ORCA-style routes, where the basis is its own token
@@ -834,13 +849,20 @@ def ExtractOutOfSteps(data, start: int = 0, end: int | None = None, program: str
            else "orca" if program == Defaults.orcaExtension else "")
     return any(data.find(needle, lastTable.end(), hi) >= 0 for needle in _OUT_OF_STEPS_NEEDLES[key])
 
-def ExtractResources(data, extensionType: str, name: str = "The input") -> tuple[int, int]:
-    """Extract CPU count and SLURM memory request from an mmap data stream.
+_ORCA_DLPNO_RE = regex.compile(rb"\bDLPNO\b", regex.IGNORECASE)
 
-    Returns (cpus, jobRam) ready for slurmHandler.
-    Falls back to Defaults for any values not found in the file, with a warning naming the file (`name`): the program
-    itself won't use what the script requests.
-    """
+
+def SlurmMemoryGB(internalRamGB: float, extensionType: str, isDlpno: bool = False) -> int:
+    """Compute SLURM --mem (GB) from internal RAM: flat +memoryBuffer, overridden by 1.2x for ORCA DLPNO."""
+    flat = int(internalRamGB + Defaults.memoryBuffer)
+    if extensionType == Defaults.orcaExtension and isDlpno:
+        overhead = float(getattr(Defaults, "orcaDlpnoMemoryOverhead", 1.2) or 1.2)
+        return max(math.ceil(overhead * internalRamGB), flat)
+    return flat
+
+
+def ExtractResourceDetails(data, extensionType: str, name: str = "The input") -> tuple[int, float, int, bool]:
+    """Extract `(cpus, internalRamGB, slurmMemGB, isDlpno)` from an mmap data stream."""
     # Per program: CPU pattern, memory pattern, and the job's memory in GB from (matched number, cpus).
     # Gaussian's %mem=NGB is the total; ORCA's %maxcore N is MB per CPU
     match extensionType:
@@ -851,7 +873,8 @@ def ExtractResources(data, extensionType: str, name: str = "The input") -> tuple
             corePattern, ramPattern, ToGB = r"nprocs\s+(\d+)", r"%maxcore\s+(\d+)", lambda ram, cpus: cpus * ram / 1000
             coreLine, ramLine, program = "%pal nprocs", "%maxcore", "ORCA"
         case _:
-            return Defaults.CPU, int(Defaults.CPU * Defaults.memoryRatio + Defaults.memoryBuffer)
+            internal = float(Defaults.CPU * Defaults.memoryRatio)
+            return Defaults.CPU, internal, int(internal + Defaults.memoryBuffer), False
 
     coreMatch = FindInMap(data, corePattern, ignoreCase=True)
     if not coreMatch:
@@ -863,8 +886,20 @@ def ExtractResources(data, extensionType: str, name: str = "The input") -> tuple
     if not ramMatch:
         agent.Warn(f"{name} has no {ramLine} line, so {program} will use its own small default memory; the job asks "
                    "SLURM for the config's.")
-    ram = ToGB(int(ramMatch.group(1)), cpus) if ramMatch else cpus * Defaults.memoryRatio
-    return cpus, int(ram + Defaults.memoryBuffer)
+    ram = float(ToGB(int(ramMatch.group(1)), cpus)) if ramMatch else float(cpus * Defaults.memoryRatio)
+    isDlpno = (extensionType == Defaults.orcaExtension) and (_ORCA_DLPNO_RE.search(data) is not None)
+    return cpus, ram, SlurmMemoryGB(ram, extensionType, isDlpno=isDlpno), isDlpno
+
+
+def ExtractResources(data, extensionType: str, name: str = "The input") -> tuple[int, int]:
+    """Extract CPU count and SLURM memory request from an mmap data stream.
+
+    Returns (cpus, jobRam) ready for slurmHandler.
+    Falls back to Defaults for any values not found in the file, with a warning naming the file (`name`): the program
+    itself won't use what the script requests.
+    """
+    cpus, _, jobRam, _ = ExtractResourceDetails(data, extensionType, name)
+    return cpus, jobRam
 
 _GAUSSIAN_S2_RE = regex.compile(rb"S\*\*2 before annihilation\s+(-?[\d.]+)")
 _ORCA_S2_RE = regex.compile(rb"Expectation value of <S\*\*2>\s*:\s*(-?[\d.]+)")

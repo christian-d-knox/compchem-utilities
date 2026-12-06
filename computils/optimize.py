@@ -194,8 +194,9 @@ class SinglePointStep:
     wallTime:   str | None   = None
     partition:  str | None   = None
     cluster:    str | None   = None
-    nbo:        bool         = False
-    checkpoint: bool         = False
+    nbo:          bool         = False
+    checkpoint:   bool         = False
+    explicitCpus: bool         = False
 
     @property
     def template(self) -> RouteTemplate:
@@ -241,7 +242,8 @@ class SinglePointStep:
         spin chosen now; the SP's is classified from the optimization's output then (spin.ClassifySpin)."""
         molecule = self.Molecule(optimization, optName)
         memory = self.memory if self.memory is not None else self.DefaultMemory(optimization, optName)
-        text = JobInputText(molecule, self.checkpoint, self.NboApplies(), self.cpus, memory)
+        text = JobInputText(molecule, self.checkpoint, self.NboApplies(), self.cpus, memory,
+                            explicitCpus=self.explicitCpus)
         coordinates = "".join(molecule.coordinateList or [])
         if coordinates:
             text = text.replace(coordinates, COORDINATES_MARKER.format(atoms=len(molecule.coordinateList),
@@ -252,7 +254,8 @@ class SinglePointStep:
         slurm = SlurmOverrides(self.wallTime, self.partition, self.cluster)
         return ChainStep(STEP_SP, self.name, self.route, self.cpus, self.memory, slurm["wallTime"],
                          slurm["partition"], slurm["cluster"], self.NboApplies(),
-                         self.checkpoint and self.extension == Defaults.gaussianExtension)
+                         self.checkpoint and self.extension == Defaults.gaussianExtension,
+                         explicitCpus=self.explicitCpus)
 
 
 # ─── One job ──────────────────────────────────────────────────────────
@@ -278,9 +281,10 @@ class OptimizationJob:
     then:        SinglePointStep | None = None
     nbo:         bool                = False
     wallTime:    str | None          = None
-    partition:   str | None          = None
-    cluster:     str | None          = None
-    spProblem:   str                 = ""      # why the scheduled SP would be skipped (set by Check)
+    partition:    str | None          = None
+    cluster:      str | None          = None
+    explicitCpus: bool                = False
+    spProblem:    str                 = ""      # why the scheduled SP would be skipped (set by Check)
 
     def Apply(self) -> None:
         """The settings onto the molecule (a copy the job owns): charge, multiplicity, spin, then its name, template,
@@ -342,7 +346,7 @@ class OptimizationJob:
         """The input as genFile would write it (the builder's preview)."""
         memory = self.memory if self.memory is not None else self.DefaultMemory()
         return JobInputText(self.molecule, self.checkpoint or self.chained, self.NboApplies(), self.cpus, memory,
-                            extraInput=self.ExtraInput(rows))
+                            extraInput=self.ExtraInput(rows), explicitCpus=self.explicitCpus, announce=True)
 
     def NboApplies(self) -> bool:
         """The $NBO keylist is Gaussian's (JobInputText writes none for ORCA)."""

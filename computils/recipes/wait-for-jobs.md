@@ -18,8 +18,15 @@ below runs as `ssh {host} "cd FOLDER && COMMAND"`. For the wait itself, add `-n 
 
          {cu} -st --wait 24769828 24769829 --wait-mode any --json
 
-2. Run that as a background command, tell the human what you're waiting for (and in which wait mode), and end your turn. Never poll `-st` or
-   sleep in a loop: the wait checks the queue for you, and the human still gets their Telegram messages.
+2. Run that as a background command inside a lightweight `job-watcher` subagent (e.g., `flash_lite`/`flash` with
+   shell access) so the main conversation stays immediately free for chatting. Tell the human what you're waiting
+   for (and in which wait mode). Never poll `-st` or sleep in a loop: the wait checks the queue for you, and the human
+   still gets their Telegram messages.
+   - To add/remove watched jobs or change `--wait-mode` on the fly, `send_message` to the active `job-watcher` subagent:
+     it kills the old wait task (`manage_task`), launches the updated `cu -st --wait ... --json` command, and waits
+     again.
+   - If the wait ends with exit `255` (dropped ssh), the watcher runs `cu -st --json` once to check status and
+     re-launches `cu -st --wait` automatically until watched jobs finish.
 
 3. When it exits, you are woken with its report:
    - `results[0].wait.mode`: the wait mode (`chain`, `all`, or `any`).

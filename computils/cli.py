@@ -19,7 +19,7 @@ ACTION_FLAGS = {
     "neva_touch": Action.NEVA_TOUCH, "info": Action.INFO, "methods": Action.METHODS, "optimize": Action.OPTIMIZE,
     "si": Action.SI_SCRAPER, "agent": Action.AGENT, "xyz": Action.XYZ, "crest": Action.CREST,
     "cancel": Action.CANCEL, "scrape": Action.SCRAPE, "config": Action.CONFIG, "gennbo": Action.GENNBO,
-    "curse": Action.CURSE,
+    "curse": Action.CURSE, "tidy": Action.TIDY,
 }
 
 
@@ -101,6 +101,10 @@ def BuildParser() -> argparse.ArgumentParser:
     actionGroup.add_argument('-curse', '--curse', nargs='*', metavar="FILE",
                              help="Run CompUtils Reaction Sequence Engine (CURSE): SMILES/.xyz/.cueif/CREST.out "
                                   "through CREST -> Opt/ModRed/Stab/OptTS -> Dedupe -> Gaussian/ORCA SP.")
+    actionGroup.add_argument('-tidy', '--tidy', nargs='*', metavar="FILE",
+                             help="Promote winning _re# outputs to canonical stems (<name>.out, <name>_SP.out), "
+                                  "archive superseded attempts into fails/ as <stem>_fail#.*, and record Failures "
+                                  "counts in <root>.cudf.")
     # Handled in Main() before parsing; listed here for --help and so argparse rejects it alongside another action
     actionGroup.add_argument('-tui', '--tui', action='store_true', help="Open the TUI. Cannot be combined with any other flag.")
     # The Neva-Touch Scheduler's hook (nevatouch.HookCommand writes it into job scripts): never typed, so not listed
@@ -130,6 +134,10 @@ def BuildParser() -> argparse.ArgumentParser:
     parser.add_argument('--cluster', default=None, metavar="NAME",
                         help="With a job command: the jobs' cluster, SLURM's -M (default: the config's; only where the "
                              "submission header sends -M).")
+    parser.add_argument('--slurm-mem', type=int, default=None, metavar="GB",
+                        help="With a job command (including -r): explicit SLURM #SBATCH --mem override in GB.")
+    parser.add_argument('--fail-dir', default=None, metavar="NAME",
+                        help="With -tidy: archive folder name for _fail# attempts (default: fails).")
     # -opt's settings (the Optimization builder's rows). --cpus/--memory are also the resources of the job a
     # Neva-Touch Scheduler hook generates (written into the hook)
     optGroup = parser.add_argument_group("optimization (-opt)")
@@ -478,7 +486,9 @@ def ParseCLI(argv: list[str]) -> Intent:
         draft.crestConstrain = path.read_text() if path.is_file() else args.constrain
     draft.crestForceConstant = args.force_constant
     # The inputs' own resources (-opt, -sp, -b, -re; Validate refuses them elsewhere: an input as written has its own)
-    draft.cpus, draft.memoryRatio = args.cpus, args.memory
+    draft.cpus, draft.memoryRatio, draft.slurmMem = args.cpus, args.memory, args.slurm_mem
+    if args.fail_dir is not None:
+        draft.failDir = args.fail_dir.strip()
     # The Neva-Touch Scheduler's next job: -opt's, and each optimizing re-run's
     thenFlags = any(value is not None for value in (args.then_sp, args.sp_cpus, args.sp_memory, args.sp_method,
                                                     args.sp_route, args.sp_wall_time, args.sp_partition,

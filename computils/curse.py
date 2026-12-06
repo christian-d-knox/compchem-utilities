@@ -36,6 +36,7 @@ _TAG_RE = regex.compile(r"\{[^{}]+\}")
 _OPT_KW_RE = regex.compile(r"(?i)(?:^|(?<=\s))opt(?:=\([^)]*\)|=[^\s]+)?(?=\s|$)")
 _FREQ_KW_RE = regex.compile(r"(?i)(?:^|(?<=\s))freq(?:=\([^)]*\)|=[^\s]+)?(?=\s|$)")
 _STABLE_KW_RE = regex.compile(r"(?i)(?:^|(?<=\s))stable(?:=\([^)]*\)|=[^\s]+)?(?=\s|$)")
+_GEOM_GUESS_KW_RE = regex.compile(r"(?i)(?:^|(?<=\s))(?:geom|guess|chkbasis|chkbas)(?:=\([^)]*\)|=[^\s]+)?(?=\s|$)")
 _GUESS_MIX_KW_RE = regex.compile(r"(?i)(?:^|(?<=\s))guess(?:=\([^)]*\bmix\b[^)]*\)|=mix)(?=\s|$)")
 _ORCA_SCF_BLOCK_RE = regex.compile(r"(?is)(%scf\b.*?)(?=\bend\b)")
 _SCF_ENERGY_RE = regex.compile(rb"SCF Done:\s+E\([^)]+\)\s*=\s*(-?\d+\.\d+)")
@@ -56,7 +57,7 @@ def _IsOss(spin: SpinState | str, multiplicity: int) -> bool:
 
 
 def _CleanStageBody(text: str, *, dropOpt: bool = False, dropFreq: bool = False,
-                    dropStable: bool = False) -> str:
+                    dropStable: bool = False, dropGeomGuess: bool = False) -> str:
     patterns = []
     if dropOpt:
         patterns.append(_OPT_KW_RE)
@@ -64,6 +65,8 @@ def _CleanStageBody(text: str, *, dropOpt: bool = False, dropFreq: bool = False,
         patterns.append(_FREQ_KW_RE)
     if dropStable:
         patterns.append(_STABLE_KW_RE)
+    if dropGeomGuess:
+        patterns.append(_GEOM_GUESS_KW_RE)
 
     def _strip(segment: str) -> str:
         cur = segment
@@ -81,17 +84,11 @@ def _CleanStageBody(text: str, *, dropOpt: bool = False, dropFreq: bool = False,
 
 
 def _ExtractMethodAndTags(stageText: str, includeOssMix: bool = False) -> str:
-    """Keep functional/basis + {tags} + spin [groups] cleanly for a middle `Stable=Opt` Gaussian stage."""
-    # Strip bracket groups except [oss: ...] or [open: ...], keep first token (method/basis) and {tags}
-    cleanNoOpt = _CleanStageBody(stageText, dropOpt=True, dropFreq=True, dropStable=True)
-    tags = _TAG_RE.findall(cleanNoOpt)
-    withoutBrackets = _BRACKET_GROUP_RE.sub(" ", cleanNoOpt)
-    headTokens = [t for t in _TAG_RE.sub(" ", withoutBrackets).split() if "/" in t or not t.startswith(("geom", "guess"))]
-    head = headTokens[0] if headTokens else (withoutBrackets.split()[0] if withoutBrackets.split() else "UB3LYP/6-31G(d)")
-    parts = [head, "stable=opt"]
-    if includeOssMix and _GUESS_MIX_KW_RE.search(stageText) is None:
+    """Keep full functional/basis, solvation, dispersion, {tags}, and [groups] for a `Stable=Opt` Gaussian stage."""
+    clean = _CleanStageBody(stageText, dropOpt=True, dropFreq=True, dropStable=True, dropGeomGuess=True)
+    parts = [clean or "UB3LYP/6-31G(d)", "stable=opt"]
+    if includeOssMix:
         parts.append("guess=mix")
-    parts.extend(tags)
     return " ".join(p for p in parts if p)
 
 
@@ -120,26 +117,28 @@ def CompileOptRoute(baseRoute: str, structureType: str, spin: SpinState | str, m
         compiled = f"{body} {' '.join(extra)}".strip() if extra else body
         return compiled, []
 
+    freqMatch = _FREQ_KW_RE.search(_BRACKET_GROUP_RE.sub(" ", stage1))
+    freqKw = freqMatch.group(0).strip() if freqMatch else "freq"
     core = _CleanStageBody(stage1, dropOpt=True, dropFreq=True, dropStable=True)
     if modred:
-        modredStage = f"{core} opt=modredundant freq".strip()
+        modredStage = f"{core} opt=modredundant {freqKw}".strip()
         if openShell:
             # Wavefunction relaxation in middle Stab invalidates ModRed Hessian -> always enforce calcfc
             stabStage = _ExtractMethodAndTags(core, includeOssMix=oss)
-            opttsStage = f"{core} opt=(ts,calcfc,noeigen,nofreeze) freq".strip()
+            opttsStage = f"{core} opt=(ts,calcfc,noeigen,nofreeze) {freqKw}".strip()
             return f"{modredStage}{STAGE_JOIN}{stabStage}{STAGE_JOIN}{opttsStage}", modred
         hess = (tsHessian or Defaults.curseTsHessian or "readfc").strip().lower()
         if hess not in ("readfc", "calcfc"):
             hess = "readfc"
-        opttsStage = f"{core} opt=(ts,{hess},noeigen,nofreeze) freq".strip()
+        opttsStage = f"{core} opt=(ts,{hess},noeigen,nofreeze) {freqKw}".strip()
         return f"{modredStage}{STAGE_JOIN}{opttsStage}", modred
 
     # Unconstrained TS
     if openShell:
         stabStage = _ExtractMethodAndTags(core, includeOssMix=oss)
-        opttsStage = f"{core} opt=(ts,calcfc,noeigen) freq".strip()
+        opttsStage = f"{core} opt=(ts,calcfc,noeigen) {freqKw}".strip()
         return f"{stabStage}{STAGE_JOIN}{opttsStage}", []
-    return f"{core} opt=(ts,calcfc,noeigen) freq".strip(), []
+    return f"{core} opt=(ts,calcfc,noeigen) {freqKw}".strip(), []
 
 
 def CompileSpRoute(baseSpRoute: str, spin: SpinState | str, multiplicity: int,
@@ -493,6 +492,7 @@ def _SubmitOptBranch(entry: ExtendedInputEntry, manifestPath: Path, manifest: di
         cluster=spStepDict.get("cluster"),
         nbo=bool(spStepDict.get("nbo")),
         checkpoint=bool(spStepDict.get("checkpoint")),
+        explicitCpus=bool(spStepDict.get("explicitCpus")),
     )
     stageInputs = {1: "\n".join(modredLines)} if modredLines else {}
     job = OptimizationJob(
@@ -510,6 +510,7 @@ def _SubmitOptBranch(entry: ExtendedInputEntry, manifestPath: Path, manifest: di
         wallTime=optPlan.get("wallTime"),
         partition=optPlan.get("partition"),
         cluster=optPlan.get("cluster"),
+        explicitCpus=bool(optPlan.get("explicitCpus")),
     )
     job.Apply()
     errors, _, fileProblem = job.Check()
@@ -540,6 +541,7 @@ def _SubmitOptBranch(entry: ExtendedInputEntry, manifestPath: Path, manifest: di
         files=[inputPath],
         cpus=optCpus,
         memoryRatio=optMem,
+        slurmMem=optPlan.get("slurmMem"),
         nextCpus=thenStep.cpus,
         nextMemoryRatio=thenStep.memory,
         wallTime=optPlan.get("wallTime"),
@@ -978,7 +980,9 @@ def RunCursePipeline(intent) -> list[TrackedJob]:
                     "methodName": chosenOptName,
                     "baseRoute": optBaseRoute,
                     "cpus": intent.cpus or Defaults.CPU,
+                    "explicitCpus": intent.cpus is not None,
                     "memoryRatio": intent.memoryRatio,
+                    "slurmMem": intent.slurmMem,
                     "wallTime": intent.wallTime,
                     "partition": intent.partition,
                     "cluster": intent.cluster,
@@ -989,6 +993,7 @@ def RunCursePipeline(intent) -> list[TrackedJob]:
                     "route": spRoute,
                     "blocks": spBlocks,
                     "cpus": intent.spCpus or Defaults.CPU,
+                    "explicitCpus": intent.spCpus is not None,
                     "memoryRatio": intent.spMemoryRatio,
                     "wallTime": intent.spWallTime or intent.wallTime,
                     "partition": intent.spPartition or intent.partition,
@@ -1054,7 +1059,9 @@ def RunCursePipeline(intent) -> list[TrackedJob]:
                 "methodName": chosenOptName,
                 "baseRoute": optBaseRoute,
                 "cpus": intent.cpus or Defaults.CPU,
+                "explicitCpus": intent.cpus is not None,
                 "memoryRatio": intent.memoryRatio,
+                "slurmMem": intent.slurmMem,
                 "wallTime": intent.wallTime,
                 "partition": intent.partition,
                 "cluster": intent.cluster,
@@ -1065,6 +1072,7 @@ def RunCursePipeline(intent) -> list[TrackedJob]:
                 "route": spRoute,
                 "blocks": spBlocks,
                 "cpus": intent.spCpus or Defaults.CPU,
+                "explicitCpus": intent.spCpus is not None,
                 "memoryRatio": intent.spMemoryRatio,
                 "wallTime": intent.spWallTime or intent.wallTime,
                 "partition": intent.spPartition or intent.partition,

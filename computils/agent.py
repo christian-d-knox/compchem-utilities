@@ -199,10 +199,14 @@ def Notice(severity: str, text: str) -> None:
     report.notices.append(text)
 
 
-def Submitted(name: str, jobID: str, cluster: str = "", output: str = "", nevaTouch: str = "") -> None:
+def Submitted(name: str, jobID: str, cluster: str = "", output: str = "", nevaTouch: str = "",
+              cpus: int | None = None, internalMemGB: float | None = None,
+              slurmMemGB: int | None = None) -> None:
     entry = {"name": name, "jobId": jobID}
-    entry.update({key: value for key, value in (("cluster", cluster), ("output", output), ("nevaTouch", nevaTouch))
-                  if value})
+    entry.update({key: value for key, value in (("cluster", cluster), ("output", output), ("nevaTouch", nevaTouch),
+                                                ("cpus", cpus), ("internalMemGB", internalMemGB),
+                                                ("slurmMemGB", slurmMemGB))
+                  if value not in ("", None)})
     report.submitted.append(entry)
 
 

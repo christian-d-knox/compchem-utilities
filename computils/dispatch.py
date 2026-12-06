@@ -20,7 +20,7 @@ from .intent    import (
     FirstTimeSetupIntent, UpdateIntent, PluginUpdateIntent, InitProjectIntent, ProfileIntent, RefreshIntent, StalkIntent,
     AttributionsIntent, NevaTouchIntent, EnvironmentIntent, InfoIntent, MethodsIntent, OptimizationIntent, SIIntent,
     CancelIntent, ScrapeIntent, ConfigIntent,
-    AgentIntent, XyzIntent, CrestIntent, GenNboIntent, CurseIntent,
+    AgentIntent, XyzIntent, CrestIntent, GenNboIntent, CurseIntent, TidyIntent,
 )
 from .          import agent
 
@@ -69,6 +69,7 @@ def Dispatch(intent: Intent) -> list[TrackedJob]:
         case SIIntent():              _DispatchSI(intent)
         case AgentIntent():           _DispatchAgent(intent)
         case AttributionsIntent():    _DispatchAttributions()
+        case TidyIntent():            _DispatchTidy(intent)
         case NevaTouchIntent():
             from .nevatouch import RunStep
             RunStep(intent)
@@ -219,7 +220,8 @@ def _ScheduledSinglePoint(asked: ThenSP, partition: str | None, cluster: str | N
                                    f"{', '.join(value[0] for value in spChoices.values())} (cu -methods).")
         spName, spRoute = choice[0], choice[3]
     step = SinglePointStep(spName, spRoute, asked.cpus or Defaults.CPU, asked.memory, asked.wallTime,
-                           asked.partition or partition, asked.cluster or cluster, asked.nbo, asked.checkpoint)
+                           asked.partition or partition, asked.cluster or cluster, asked.nbo, asked.checkpoint,
+                           explicitCpus=asked.cpus is not None)
     if step.nbo and not step.NboApplies():
         agent.Warn(f"--sp-nbo is Gaussian's ($NBO keylist): the SP ({step.name}) runs in ORCA, so none is written.")
     return step, False
@@ -450,7 +452,7 @@ def _DispatchCrest(intent: CrestIntent) -> list[TrackedJob]:
         taken.add(name)
         job = CrestJob(molecule, name, charge, multiplicity, label, options, cText,
                        intent.forceConstant or DEFAULT_FORCE_CONSTANT, intent.cpus or Defaults.CPU, intent.memoryRatio,
-                       intent.wallTime, intent.partition, intent.cluster)
+                       intent.wallTime, intent.partition, intent.cluster, slurmMem=getattr(intent, "slurmMem", None))
         job.Apply()
         errors, warnings = job.Check()
         if errors:
@@ -661,7 +663,7 @@ def _DispatchOptimizeEntries(entries, sourcePath: Path, intent: OptimizationInte
         job = OptimizationJob(molecule, entry.name, charge, multiplicity, spin, template, extension,
                               intent.cpus or Defaults.CPU, intent.memoryRatio, intent.checkpoint, stageInputs,
                               then, nbo=intent.nbo7, wallTime=intent.wallTime, partition=intent.partition,
-                              cluster=intent.cluster)
+                              cluster=intent.cluster, explicitCpus=intent.cpus is not None)
         job.Apply()
         if job.nbo and not job.NboApplies():
             agent.Warn(f"{item}: -nbo is Gaussian's ($NBO keylist): {label} runs in ORCA, so none is written.")
@@ -697,6 +699,7 @@ def _DispatchOptimizeEntries(entries, sourcePath: Path, intent: OptimizationInte
     for job, path in writtenJobs:
         draft = job.Draft(path)
         draft.noGates = intent.noGates
+        draft.slurmMem = intent.slurmMem
         runJob(Molecule(path, path.stem, 0, 0, 0, path.suffix, path.stem), draft.Finalize(), trackedJobs)
     submitted = _AfterSubmission(trackedJobs)
     if agent.dryRun:
@@ -841,7 +844,7 @@ def _DispatchOptimize(intent: OptimizationIntent) -> list[TrackedJob]:
     job = OptimizationJob(molecule, intent.name or molecule.rootName, charge, multiplicity, spin, template, extension,
                           intent.cpus or Defaults.CPU, intent.memoryRatio, intent.checkpoint, dict(intent.modred),
                           then, nbo=intent.nbo7, wallTime=intent.wallTime, partition=intent.partition,
-                          cluster=intent.cluster)
+                          cluster=intent.cluster, explicitCpus=intent.cpus is not None)
     job.Apply()
     if job.nbo and not job.NboApplies():
         agent.Warn(f"-nbo is Gaussian's ($NBO keylist): {label} runs in ORCA, so none is written.")
@@ -865,7 +868,7 @@ def _DispatchOptimize(intent: OptimizationIntent) -> list[TrackedJob]:
     spinText = "Open Shell" if multiplicity > 1 else spin.name + (f" ({spinReason})" if spinReason and not intent.spin else "")
     _OptimizeResultRecord(job, path, label, charge, multiplicity, spin, spinText, then, build, molecule)
     draft = job.Draft(path)
-    draft.stalk, draft.stalkLoop, draft.noGates = intent.stalk, intent.stalkLoop, intent.noGates
+    draft.stalk, draft.stalkLoop, draft.noGates, draft.slurmMem = intent.stalk, intent.stalkLoop, intent.noGates, intent.slurmMem
     submitted = _DispatchRun(draft.Finalize())
     if agent.dryRun:
         command = [arg for arg in sys.argv[1:] if arg != "--dry-run"]
@@ -900,7 +903,34 @@ def _DispatchExcel(intent: ExcelIntent) -> None:
     goodVibesProcessor(intent.inputFile)
 
 
+def _DispatchTidy(intent: TidyIntent) -> None:
+    from .tidy import RunTidy
+    RunTidy(intent.files, intent.failDir)
+
+
 def _DispatchGoodVibes(intent: GoodVibesIntent) -> None:
+    # Un-promoted _re files mismatch <name>/<name>_SP pairing in GoodVibes: require `cu -tidy` first
+    from .datafile import RootName
+    from .tidy import FindUnpromotedGroups
+    byDir: dict[Path, set[str]] = {}
+    for rawPath in intent.files:
+        p = Path(rawPath).resolve()
+        byDir.setdefault(p.parent, set()).add(RootName(p.stem))
+    unpromotedFiles: list[str] = []
+    for folder, roots in byDir.items():
+        if not folder.is_dir():
+            continue
+        for _, paths in FindUnpromotedGroups(folder, roots).items():
+            unpromotedFiles.extend(p.name for p in paths)
+    if unpromotedFiles:
+        preview = ", ".join(unpromotedFiles[:6]) + (f" (+{len(unpromotedFiles) - 6} more)" if len(unpromotedFiles) > 6 else "")
+        agent.Stop(
+            f"Un-promoted _re outputs exist ({preview}). GoodVibes pairs files strictly by <name> and "
+            f"<name>_SP stem, so re-runs must be promoted before running GoodVibes.",
+            "cu -tidy --json",
+            "Promote winning _re outputs and archive failed attempts into fails/ before -gv.",
+        )
+        return
     # GoodVibes stops at the first structure without its single point file; name every one of them up front instead
     from .analysis import ALLOW_ALL, GOODVIBES_OUTPUT, GoodVibesArguments, SpcPartners, goodVibesProcessor
     inputs, _, missing = SpcPartners(intent.files, intent.singlePointPattern)

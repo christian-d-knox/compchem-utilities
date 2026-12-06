@@ -101,6 +101,7 @@ class Defaults:
     memoryRatio = 2.0
     highMemoryRatio = 6.0
     memoryBuffer = 2
+    orcaDlpnoMemoryOverhead = 1.2
     wallTime = "24"
     cluster = ""
     partition = ""
@@ -118,8 +119,8 @@ class Defaults:
     dataExtension = ".cudf"
     extendedInputExtension = ".cueif"
     # What runs where
-    methodNames = ["B3LYP","M062X","M06","M06L","B2PLYP","wB97XD","DLPNO-CCSD(T)","BLYP"]
-    targetProgram = ["G16","G16","G16","G16","G16","G16","O","G16"]
+    methodNames = ["B3LYP","M062X","M06","M06L","B2PLYP","wB97XD","DLPNO-CCSD(T1)","DLPNO-CCSD(T0)","DLPNO-CCSD(T)","BLYP"]
+    targetProgram = ["G16","G16","G16","G16","G16","G16","O","O","O","G16"]
     # Open-shell handling
     openShellReference = "U"
     ossSpinThreshold = 0.1
@@ -184,6 +185,7 @@ class Defaults:
     ntsImagCutoff = 100.0
     ntsAutoEscalateOom = True
     autoExtractNbo = True
+    tidyFailFolder = "fails"
     curseDedupe = True
     curseDedupeEnergy = 0.05
     curseDedupeRmsd = 0.15
@@ -208,7 +210,7 @@ class Defaults:
             "binDirectory", "projectMarker",
         ],
         "slurm.toml": [
-            "CPU", "memoryRatio", "highMemoryRatio", "memoryBuffer",
+            "CPU", "memoryRatio", "highMemoryRatio", "memoryBuffer", "orcaDlpnoMemoryOverhead",
             "wallTime", "cluster", "partition", "hpcType",
             "stalkDuration", "stalkFrequency", "submissionList",
             "ntsWallTimeSteps", "ntsMaxWallTime", "ntsMaxMemoryRatio", "ntsMaxNodeMemoryGB", "ntsMinCpus",
@@ -239,7 +241,7 @@ class Defaults:
         "qol.toml": [
             "colorMode", "bareCommandOpensTUI", "trackedJobHours", "routeUnderEachMethod", "autoNTS",
             "ntsReRunLimit", "ntsMaxTotalReRuns", "ntsPreSpGates", "ntsImagCutoff", "ntsAutoEscalateOom",
-            "autoExtractNbo", "curseDedupe", "curseDedupeEnergy", "curseDedupeRmsd", "curseTsHessian",
+            "autoExtractNbo", "tidyFailFolder", "curseDedupe", "curseDedupeEnergy", "curseDedupeRmsd", "curseTsHessian",
             "rdkitConformers",
             "agentPluginFolder", "agentPluginUpdater", "agentPluginRepo", "agentPluginBranch",
             "agentPluginProfile",
@@ -275,6 +277,8 @@ class Defaults:
         "memoryRatio": "Memory-to-CPU ratio for standard jobs (GB per core).",
         "highMemoryRatio": "Memory-to-CPU ratio for high-memory jobs, e.g. DLPNO (GB per core).",
         "memoryBuffer": "Additional memory headroom added on top of the computed request (GB).",
+        "orcaDlpnoMemoryOverhead": "SLURM memory multiplier override (default 1.2 = +20%%) for ORCA DLPNO jobs; "
+            "overrides memoryBuffer when larger.",
         "wallTime": "Default wall time (hours).",
         "cluster": "Default cluster for job submission. REQUIRED — program will error at startup if unset.",
         "partition": "Default partition for job submission. REQUIRED — program will error at startup if unset.",
@@ -293,6 +297,7 @@ class Defaults:
         "gennboExecutable": "Standalone GenNBO executable name or path for `cu -gennbo` jobs on .47 archives.",
         "gennboNonVariant": "Standalone GenNBO SLURM script environment (PATH/modules) run before gennbo in `cu -gennbo` jobs.",
         "autoExtractNbo": "Automatically extract standalone <name>.nbo from Gaussian -nbo outputs and patch <name>.47 keywords (stripping ARCHIVE) on the compute node.",
+        "tidyFailFolder": "Subfolder name where `cu -tidy` archives superseded/failed attempts as <stem>_fail#.* (default: fails).",
         "solvent": "The solvent written where a method asks for it ({smd} in a Gaussian or ORCA route, {alpb} in"
             " CREST's options), in each program's own form, e.g. THF. Usually a project's (project.toml); empty for"
             " the gas phase.",
@@ -387,9 +392,10 @@ class Defaults:
 
     # Keys a project's <marker>/project.toml may override. Everything else is machine- or program-wide
     _PROJECT_KEYS: list[str] = [
-        "CPU", "memoryRatio", "highMemoryRatio", "memoryBuffer", "wallTime", "cluster", "partition",
+        "CPU", "memoryRatio", "highMemoryRatio", "memoryBuffer", "orcaDlpnoMemoryOverhead",
+        "wallTime", "cluster", "partition",
         "openShellReference", "ossSpinThreshold", "nboKeylist", "solvent",
-        "curseDedupe", "curseDedupeEnergy", "curseDedupeRmsd", "curseTsHessian",
+        "tidyFailFolder", "curseDedupe", "curseDedupeEnergy", "curseDedupeRmsd", "curseTsHessian",
     ]
     # Global values displaced by project overrides, and the project values that replaced them. Used so project values
     # never leak into the global TOML files when a wizard re-saves a section

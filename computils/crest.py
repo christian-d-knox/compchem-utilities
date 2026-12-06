@@ -421,6 +421,7 @@ class CrestJob:
     nevaTouch:       str          = ""
     chainFile:       str          = ""
     hookCommand:     list[str]    = field(default_factory=list)
+    slurmMem:        int | None   = None
 
     def __post_init__(self) -> None:
         # The species' search, however its name was typed (8a -> 8a_CREST; JobName)
@@ -461,6 +462,8 @@ class CrestJob:
 
     @property
     def jobRam(self) -> int:
+        if self.slurmMem is not None:
+            return int(self.slurmMem)
         return int(self.cpus * self.memoryRatio + Defaults.memoryBuffer)
 
     def Apply(self) -> None:

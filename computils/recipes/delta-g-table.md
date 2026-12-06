@@ -5,9 +5,12 @@ do arithmetic in your head. **Every number that goes into something the human ke
 profile, SI values, figure labels) is an Excel formula in a workbook**: never a value computed by a script or
 `python -c`. A quick check that ends up nowhere may use any calculator tool; say which.
 
-1. Every species needs its optimization (with frequencies) and its single point (8a.out and 8a_SP.out). `next`
-   lists the ones without a single point (`-sp`). Each file's `formula` is its molecular formula:
+1. Every species needs its optimization (with frequencies) and its single point (`8a.out` and `8a_SP.out`). If any
+   winning re-runs are still named `_re#` (e.g. `8a_re2.out`, `8a_re2_SP_re3.out`), run `{cu} -tidy --json` first
+   to promote them to canonical stems (`8a.out`, `8a_SP.out`), archive superseded attempts to `fails/`, and update
+   `Failures` in `<root>.cudf`. Then inspect statuses (`next` lists missing SPs):
 
+       {cu} -tidy --json
        {cu} -info 8a.out 8b.out 8a_SP.out 8b_SP.out --json
 
 2. Run GoodVibes on the structures (their _SP files are found by name). Defaults: Head-Gordon qh-H, Grimme qh-S,

@@ -69,6 +69,7 @@ class ChainStep:
     isTs:                bool | None  = None
     expectedSpin:        str          = ""
     blocks:              list[str]    = field(default_factory=list)
+    explicitCpus:        bool         = False
 
     @classmethod
     def FromRecord(cls, record: dict) -> "ChainStep":
@@ -201,7 +202,7 @@ def _SubmitSinglePoint(intent: NevaTouchIntent, output: Path) -> TrackedJob | No
         spIntent = SinglePointIntent(files=[output], nevaTouch=NTS_DONE, route=spRoute, cpus=step.cpus,
                                      memoryRatio=step.memoryRatio, nbo7=step.nbo, checkpoint=step.checkpoint,
                                      wallTime=step.wallTime, partition=step.partition, cluster=step.cluster,
-                                     blocks=spBlocks)
+                                     blocks=spBlocks, explicitCpus=step.explicitCpus)
         console.print(f"[info]The chain's next step: {step.kind}, {escape(step.name)} ({escape(spRoute)}).[/info]")
     else:
         spIntent = SinglePointIntent(files=[output], nevaTouch=NTS_DONE, cpus=intent.cpus,
