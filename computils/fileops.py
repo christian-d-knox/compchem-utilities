@@ -471,7 +471,7 @@ def ExtractRouteEcho(data, start: int = 0) -> str | None:
     #  #p opt freq=noraman b3lyp genecp scrf=(smd,solvent=water) 5d empiricald
     #  ispersion=gd3bj
     #  -------------------------------------------------------------
-    blockMatch = FindInMap(data, r"(?m)^ *-{20,}\r?\n( *#[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,20}?) *-{20,}\r?$",
+    blockMatch = FindInMap(data, r"(?m)^ *-{5,}[ \t]*\r?\n( *#[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,20}?) *-{5,}[ \t]*\r?$",
                            start=start)
     if blockMatch is None:
         return None
@@ -711,11 +711,8 @@ def FindTermination(data, start: int = 0, end: int | None = None, reverse: bool 
                     bestPos, bestRaw = pos, needle
             if bestRaw:
                 return _ByteMatch(bestPos, bestPos + len(bestRaw), bestRaw)
-    if reverse:
-        return FindInMap(data, fallback, True, True, max(lo, hi - TERMINATION_TAIL), hi)
-    if hi - lo <= TERMINATION_TAIL:
-        return FindInMap(data, fallback, False, True, lo, hi)
-    return None
+    tailLo = max(lo, hi - TERMINATION_TAIL)
+    return FindInMap(data, fallback, reverse, True, tailLo, hi)
 
 def TerminationVariant(termLine: _ByteMatch | regex.Match | None) -> str:
     """The terminationVariants entry a FindTermination match is, or '' for None."""

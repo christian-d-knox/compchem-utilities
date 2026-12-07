@@ -354,11 +354,12 @@ def _ReadProgress(job: TrackedJob, final: bool = False) -> None:
         while not job.ended:
             if not job.stepRead and not _ReadStep(job, data):
                 break
-            if FindTermination(data, job.bookmark) is None:
+            lastTerm = FindTermination(data, job.bookmark)
+            if lastTerm is None:
                 _ReadReports(job, data)
                 break
             # A step has ended since the bookmark. Several may have, if the job outran the pings: take the first
-            termLine = FindTermination(data, job.bookmark, reverse=False)
+            termLine = FindTermination(data, job.bookmark, reverse=False) or lastTerm
             termination = TerminationVariant(termLine)
             internal = IsInternalStep(data, termLine) if job.program == Defaults.gaussianExtension else False
             if internal is None and not final and termination != Defaults.terminationVariants[2]:
